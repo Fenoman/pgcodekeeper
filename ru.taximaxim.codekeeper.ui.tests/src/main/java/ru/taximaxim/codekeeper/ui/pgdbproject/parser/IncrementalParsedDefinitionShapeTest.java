@@ -165,7 +165,12 @@ class IncrementalParsedDefinitionShapeTest {
         // its own - in SINGLE mode the schema is taken from the database instead.
         // Each of the nine corpus entries opens with CREATE SCHEMA, so the total
         // dropped by exactly nine. The kinds this test is about are unaffected.
-        assertEquals(29, shaped);
+        //
+        // The primary key declared inside CREATE TABLE in the first entry is a
+        // definition of its own: a constraint with no location of its own takes
+        // the location of its table (PgConstraint.getLocation), so it is listed
+        // with the statements that have one.
+        assertEquals(30, shaped);
     }
 
     /**
