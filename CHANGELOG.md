@@ -7,11 +7,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
 ### Changed
 
-- Repeated PostgreSQL `Get changes` reuses the structural model of an unchanged project to reduce CPU work. Every SQL file is checked by content, including external edits preserving file size and modification time. Project, settings or comparison-depth changes require a fresh load; the database is loaded on every run.
-- The first structural project comparison validates consumed files while the database is still loading. File hashing reuses one buffer per pass to reduce temporary allocations; final file-set and project-change checks still run after both sides finish.
-- PostgreSQL `Get changes` reduces memory use by omitting reference-location maps from comparison models. Dependency analysis, migration scripts and the SQL editor's navigation index are preserved.
+### Fixed
 
 ## [15.6.1-neo1] - 2026-12-08
 
@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Clearing a name filter over a large comparison is no longer slow: the object table pays for match highlighting only while a filter is set. Over eleven thousand objects, clearing a filter that had matched one of them took about a minute with the window unresponsive; it now takes a fraction of a second, and filling the table after `Get changes` is twenty times faster.
 - The job that rebuilds a whole project index is shown in the progress view and names the project it is rebuilding, instead of running hidden for the better part of a minute.
 - The tooltip of the excluded-schemas setting says what excluding a schema actually costs: the index is what answers hover documentation and the file outline, so an excluded schema stops being explainable in the editor.
+- Repeated PostgreSQL `Get changes` reuses the structural model of an unchanged project to reduce CPU work. Every SQL file is checked by content, including external edits preserving file size and modification time. Project, settings or comparison-depth changes require a fresh load; the database is loaded on every run.
+- The first structural project comparison validates consumed files while the database is still loading. File hashing reuses one buffer per pass to reduce temporary allocations; final file-set and project-change checks still run after both sides finish.
+- PostgreSQL `Get changes` reduces memory use by omitting reference-location maps from comparison models. Dependency analysis, migration scripts and the SQL editor's navigation index are preserved.
+- Updated Core to `15.6.1-neo1`, built on upstream `15.6.1`. The `pg_attver` entry that PostgreSQL 16.16 and 18.7 store in column options no longer shows tables as changed, whether it comes from the database or from a project file written by an earlier version, and is dropped in the catalog query itself. A table attached or detached with `ALTER TABLE ... ATTACH/DETACH PARTITION` in a project file keeps its row level security, partition key, tablespace, persistence and access method. The update also brings concurrent preparation of catalog worker connections, snapshot reuse for cached indexes and triggers, smaller column-option payloads and fewer temporary allocations when decoding cached strings.
 
 ### Fixed
 
@@ -61,6 +65,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - The warning in the commit dialog wraps instead of widening the dialog to fit it.
 - The standalone application keeps the workspace state it supports across an upgrade; only the persisted elements of features it does not ship are removed.
 - An edit made to the project while a comparison is running is reported as such and the comparison is marked stale at once, instead of surfacing later as an unrelated error.
+- Updated the SWTBot editor test for the full-analysis prompt: it checks that full analysis is available and verifies cancellation without creating a migration folder.
 
 ## [15.6.1] - 2026-11-26
 

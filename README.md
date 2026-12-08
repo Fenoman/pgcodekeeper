@@ -115,7 +115,7 @@ MAVEN_REPO="$(mktemp -d)"
 
 git clone --branch neo https://github.com/Fenoman/pgcodekeeper-core.git
 cd pgcodekeeper-core
-git checkout 8f3982c126678877d2c746b2612a9f70b02b9db4
+git checkout 176a970ca3fb8f37241ff6e9b791082141a25a00
 mvn -B -ntp clean install -DskipTests -Dmaven.repo.local="$MAVEN_REPO"
 cd ..
 
@@ -125,7 +125,7 @@ mvn -B -ntp clean verify -DskipTests -Dmaven.repo.local="$MAVEN_REPO"
 ```
 
 CI pins Core to immutable commit
-`8f3982c126678877d2c746b2612a9f70b02b9db4`; changing the `neo` branch does
+`176a970ca3fb8f37241ff6e9b791082141a25a00`; changing the `neo` branch does
 not silently change a plugin build. Standalone archives for Linux, Windows,
 macOS x86_64, and macOS aarch64 are created in
 `ru.taximaxim.codekeeper.mainapp/product/rcp/target/products`.

@@ -170,7 +170,7 @@ class ExactLineTest(unittest.TestCase):
         self.assertEqual([], VERIFY.errors)
 
     def test_core_pin_has_a_single_source_of_truth(self):
-        expected_commit = "8f3982c126678877d2c746b2612a9f70b02b9db4"
+        expected_commit = "176a970ca3fb8f37241ff6e9b791082141a25a00"
 
         self.assertEqual(expected_commit, VERIFY.CORE_COMMIT)
         self.assertEqual(
