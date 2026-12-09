@@ -17,14 +17,14 @@ package ru.taximaxim.codekeeper.ui.differ;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
+import java.util.stream.StreamSupport;
 
-import org.eclipse.jgit.diff.DiffEntry;
-import org.eclipse.jgit.diff.DiffFormatter;
 import org.eclipse.jgit.errors.NoWorkTreeException;
 import org.eclipse.jgit.lib.BaseRepositoryBuilder;
 import org.eclipse.jgit.lib.Constants;
@@ -32,15 +32,10 @@ import org.eclipse.jgit.lib.IndexDiff;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ProgressMonitor;
 import org.eclipse.jgit.lib.Repository;
-import org.eclipse.jgit.revwalk.RevCommit;
-import org.eclipse.jgit.revwalk.RevTree;
-import org.eclipse.jgit.revwalk.RevWalk;
-import org.eclipse.jgit.revwalk.filter.RevFilter;
 import org.eclipse.jgit.storage.file.FileRepositoryBuilder;
 import org.eclipse.jgit.treewalk.FileTreeIterator;
 import org.eclipse.jgit.treewalk.filter.PathFilterGroup;
 import org.eclipse.jgit.treewalk.filter.TreeFilter;
-import org.eclipse.jgit.util.io.NullOutputStream;
 
 import ru.taximaxim.codekeeper.ui.Log;
 import ru.taximaxim.codekeeper.ui.localizations.Messages;
@@ -53,6 +48,7 @@ final class GitUserReader implements AutoCloseable {
     }
 
     private final Repository repo;
+    private final Path projectPath;
 
     /**
      * Base constructor that search git repository from given path
@@ -65,6 +61,7 @@ final class GitUserReader implements AutoCloseable {
     public GitUserReader(Path path) throws IOException {
         FileRepositoryBuilder builder = new FileRepositoryBuilder().findGitDir(path.toFile());
         repo = builder.build();
+        projectPath = path;
     }
 
     public Path getLocation() {
@@ -75,6 +72,34 @@ final class GitUserReader implements AutoCloseable {
 
     Path getGitDirectory() throws IOException {
         return repo.getDirectory().toPath().toRealPath();
+    }
+
+    /**
+     * Returns the project path relative to the work tree, with {@code /} as
+     * the separator. It is empty for a project at the root of the work tree
+     * and for a bare repository. Symbolic links on either side are resolved
+     * first.
+     */
+    String projectPrefix() {
+        if (repo.isBare()) {
+            return ""; //$NON-NLS-1$
+        }
+        Path workTree = realOrAbsolute(repo.getWorkTree().toPath());
+        Path project = realOrAbsolute(projectPath);
+        if (!project.startsWith(workTree) || project.equals(workTree)) {
+            return ""; //$NON-NLS-1$
+        }
+        return StreamSupport.stream(workTree.relativize(project).spliterator(),
+                false).map(Path::toString)
+                .collect(Collectors.joining("/")); //$NON-NLS-1$
+    }
+
+    private static Path realOrAbsolute(Path path) {
+        try {
+            return path.toRealPath();
+        } catch (IOException ex) {
+            return path.toAbsolutePath().normalize();
+        }
     }
 
     /**
@@ -92,12 +117,17 @@ final class GitUserReader implements AutoCloseable {
         parseLastChange(metas, null, isCancelled);
     }
 
+    /**
+     * Looks up the committed authors of the requested paths and removes the
+     * paths that get one from the map. With a service the authors come from
+     * the author index. Without one the history is walked for the requested
+     * paths only and nothing is stored.
+     */
     HistoryStats parseLastChange(Map<String, List<ElementMetaInfo>> metas,
-            GitAuthorCache cache, BooleanSupplier isCancelled) {
+            GitAuthorIndexService service, BooleanSupplier isCancelled) {
         int requested = metas.size();
         if (isCancelled.getAsBoolean() || metas.isEmpty()) {
-            return HistoryStats.empty(requested,
-                    isCancelled.getAsBoolean());
+            return HistoryStats.empty(requested, isCancelled.getAsBoolean());
         }
 
         ObjectId head;
@@ -109,103 +139,59 @@ final class GitUserReader implements AutoCloseable {
             return HistoryStats.empty(requested, false);
         }
         if (head == null || isCancelled.getAsBoolean()) {
-            return HistoryStats.empty(requested,
-                    isCancelled.getAsBoolean());
+            return HistoryStats.empty(requested, isCancelled.getAsBoolean());
         }
 
-        long cacheReadNanos = 0;
-        int cacheHits = 0;
-        boolean memoryHit = false;
-        boolean diskHit = false;
-        boolean snapshotMatched = false;
-        Path gitDirectory = null;
-        if (cache != null) {
+        long started = System.nanoTime();
+        if (service != null) {
             try {
-                gitDirectory = getGitDirectory();
+                GitAuthorIndexService.Answer answer = service.authors(
+                        getGitDirectory(), projectPrefix(), head,
+                        Set.copyOf(metas.keySet()), isCancelled);
+                int resolved = apply(metas, answer.authors(), isCancelled);
+                return new HistoryStats(requested, resolved, answer.source(),
+                        answer.fromMemory(), answer.commitsAdded(),
+                        answer.commitsDropped(), answer.taintedPaths(),
+                        System.nanoTime() - started,
+                        answer.cancelled() || isCancelled.getAsBoolean());
             } catch (IOException ex) {
-                cache = null;
+                Log.log(Log.LOG_ERROR,
+                        Messages.DiffTableViewer_error_reading_git_history, ex);
+                return HistoryStats.empty(requested, false);
             }
         }
-        if (cache != null) {
-            long started = System.nanoTime();
-            GitAuthorCache.Lookup lookup =
-                    cache.lookup(gitDirectory, head.name(), metas.keySet());
-            cacheReadNanos = System.nanoTime() - started;
-            memoryHit = lookup.memoryHit();
-            diskHit = lookup.diskHit();
-            snapshotMatched = lookup.snapshotMatched();
-            for (Map.Entry<String, String> hit
-                    : lookup.authors().entrySet()) {
-                if (isCancelled.getAsBoolean()) {
-                    return new HistoryStats(requested, cacheHits, 0,
-                            cacheReadNanos, 0, 0, memoryHit, diskHit,
-                            snapshotMatched, false, true, false);
-                }
-                List<ElementMetaInfo> meta = metas.remove(hit.getKey());
-                if (meta != null) {
-                    meta.forEach(e -> e.setGitUser(hit.getValue()));
-                    cacheHits++;
-                }
-            }
-        }
-        if (metas.isEmpty() || isCancelled.getAsBoolean()) {
-            return new HistoryStats(requested, cacheHits, 0,
-                    cacheReadNanos, 0, 0, memoryHit, diskHit,
-                    snapshotMatched, false,
-                    isCancelled.getAsBoolean(), true);
-        }
 
-        Map<String, String> resolved = new LinkedHashMap<>();
-        boolean historyComplete = false;
-        long historyStarted = System.nanoTime();
-        try (RevWalk r = new RevWalk(repo);
-                DiffFormatter df =
-                        new DiffFormatter(NullOutputStream.INSTANCE)) {
-            r.setRevFilter(RevFilter.NO_MERGES);
-            r.markStart(r.lookupCommit(head));
-            df.setRepository(repo);
-            df.setPathFilter(requestedPathFilter(metas));
-            Iterator<RevCommit> it = r.iterator();
-
-            while (!isCancelled.getAsBoolean() && it.hasNext()
-                    && !metas.isEmpty()) {
-                RevCommit commit = it.next();
-                String author = commit.getAuthorIdent().getName();
-                RevTree parent = commit.getParentCount() > 0
-                        ? r.parseCommit(commit.getParent(0).getId()).getTree()
-                        : null;
-
-                List<DiffEntry> de = df.scan(parent, commit.getTree());
-                for (DiffEntry d : de) {
-                    if (isCancelled.getAsBoolean()) {
-                        break;
-                    }
-                    List<ElementMetaInfo> meta =
-                            metas.remove(d.getNewPath());
-                    if (meta != null) {
-                        meta.forEach(e -> e.setGitUser(author));
-                        resolved.put(d.getNewPath(), author);
-                    }
-                }
-            }
-            historyComplete = !isCancelled.getAsBoolean();
+        Map<String, String> authors = new LinkedHashMap<>();
+        try {
+            GitAuthorIndexBuilder.WalkResult walk =
+                    GitAuthorIndexBuilder.targetedWalk(repo, head,
+                            metas.keySet(), isCancelled);
+            walk.found().forEach((path, attribution) ->
+                    authors.put(path, attribution.author()));
         } catch (IOException ex) {
             Log.log(Log.LOG_ERROR,
                     Messages.DiffTableViewer_error_reading_git_history, ex);
         }
-        long historyNanos = System.nanoTime() - historyStarted;
+        int resolved = apply(metas, authors, isCancelled);
+        return new HistoryStats(requested, resolved,
+                GitAuthorIndexService.Source.NONE, false, 0, 0, 0,
+                System.nanoTime() - started, isCancelled.getAsBoolean());
+    }
 
-        long cacheWriteNanos = 0;
-        boolean cacheStored = false;
-        if (cache != null && historyComplete && !resolved.isEmpty()) {
-            long started = System.nanoTime();
-            cacheStored = cache.store(gitDirectory, head.name(), resolved);
-            cacheWriteNanos = System.nanoTime() - started;
+    private static int apply(Map<String, List<ElementMetaInfo>> metas,
+            Map<String, String> authors, BooleanSupplier isCancelled) {
+        int resolved = 0;
+        for (Map.Entry<String, String> author : authors.entrySet()) {
+            if (isCancelled.getAsBoolean()) {
+                break;
+            }
+            List<ElementMetaInfo> meta = metas.remove(author.getKey());
+            if (meta != null) {
+                meta.forEach(e -> e.setGitUser(author.getValue()));
+                resolved++;
+            }
         }
-        return new HistoryStats(requested, cacheHits, resolved.size(),
-                cacheReadNanos, historyNanos, cacheWriteNanos,
-                memoryHit, diskHit, snapshotMatched, cacheStored,
-                isCancelled.getAsBoolean(), historyComplete);
+        return resolved;
     }
 
     public void parseLocalChanges(Map<String, List<ElementMetaInfo>> metas) {
@@ -266,22 +252,20 @@ final class GitUserReader implements AutoCloseable {
 
     record HistoryStats(
             int requested,
-            int cacheHits,
-            int historyResolved,
-            long cacheReadNanos,
+            int resolved,
+            GitAuthorIndexService.Source source,
+            boolean fromMemory,
+            int commitsAdded,
+            int commitsDropped,
+            int taintedPaths,
             long historyNanos,
-            long cacheWriteNanos,
-            boolean memoryHit,
-            boolean diskHit,
-            boolean snapshotMatched,
-            boolean cacheStored,
-            boolean cancelled,
-            boolean historyComplete) {
+            boolean cancelled) {
 
         private static HistoryStats empty(int requested,
                 boolean cancelled) {
-            return new HistoryStats(requested, 0, 0, 0, 0, 0,
-                    false, false, false, false, cancelled, false);
+            return new HistoryStats(requested, 0,
+                    GitAuthorIndexService.Source.NONE, false, 0, 0, 0, 0,
+                    cancelled);
         }
     }
 

@@ -1272,12 +1272,12 @@ public class DiffTableViewer extends Composite {
                     reader.parseLocalChanges(metas, isCancelled);
                     long localNanos = System.nanoTime() - started;
                     int afterLocal = metas.size();
-                    GitAuthorCache cache = GitAuthorCache.workspaceCache();
+                    GitAuthorIndexService service = GitAuthorIndexService.workspace();
                     GitUserReader.HistoryStats stats =
-                            reader.parseLastChange(metas, cache, isCancelled);
+                            reader.parseLastChange(metas, service, isCancelled);
                     publishGitAuthorTelemetry(requested, afterLocal,
                             localNanos, System.nanoTime() - started,
-                            cache != null, stats);
+                            service != null, stats);
                     return isCancelled.getAsBoolean() ? Status.CANCEL_STATUS : Status.OK_STATUS;
                 } catch (IOException e) {
                     return new Status(IStatus.ERROR, PLUGIN_ID.THIS, Messages.DiffTableViewer_error_reading_git_history,
@@ -1309,45 +1309,34 @@ public class DiffTableViewer extends Composite {
 
     private static void publishGitAuthorTelemetry(int requested,
             int afterLocal, long localNanos, long totalNanos,
-            boolean cacheEnabled, GitUserReader.HistoryStats stats) {
-        String cacheSource;
-        if (!cacheEnabled) {
-            cacheSource = "disabled"; //$NON-NLS-1$
-        } else if (!stats.snapshotMatched()) {
-            cacheSource = "miss"; //$NON-NLS-1$
-        } else if (stats.memoryHit()) {
-            cacheSource = "memory"; //$NON-NLS-1$
-        } else if (stats.diskHit()) {
-            cacheSource = "disk"; //$NON-NLS-1$
-        } else {
-            cacheSource = "unknown"; //$NON-NLS-1$
-        }
+            boolean indexEnabled, GitUserReader.HistoryStats stats) {
+        String indexSource = indexEnabled
+                ? stats.source().name().toLowerCase(Locale.ROOT)
+                : "disabled"; //$NON-NLS-1$
         PerformanceTelemetry.publish(new StringBuilder(320)
                 .append("pgCodeKeeper Git authors: requested=") //$NON-NLS-1$
                 .append(requested)
                 .append(" after_local=") //$NON-NLS-1$
                 .append(afterLocal)
-                .append(" cache_source=") //$NON-NLS-1$
-                .append(cacheSource)
-                .append(" cache_hits=") //$NON-NLS-1$
-                .append(stats.cacheHits())
-                .append(" history_resolved=") //$NON-NLS-1$
-                .append(stats.historyResolved())
+                .append(" index_source=") //$NON-NLS-1$
+                .append(indexSource)
+                .append(" index_memory=") //$NON-NLS-1$
+                .append(stats.fromMemory())
+                .append(" resolved=") //$NON-NLS-1$
+                .append(stats.resolved())
+                .append(" commits_added=") //$NON-NLS-1$
+                .append(stats.commitsAdded())
+                .append(" commits_dropped=") //$NON-NLS-1$
+                .append(stats.commitsDropped())
+                .append(" tainted=") //$NON-NLS-1$
+                .append(stats.taintedPaths())
                 .append(" local_ms=") //$NON-NLS-1$
                 .append(TimeUnit.NANOSECONDS.toMillis(localNanos))
-                .append(" cache_read_ms=") //$NON-NLS-1$
-                .append(TimeUnit.NANOSECONDS.toMillis(
-                        stats.cacheReadNanos()))
                 .append(" history_ms=") //$NON-NLS-1$
                 .append(TimeUnit.NANOSECONDS.toMillis(
                         stats.historyNanos()))
-                .append(" cache_write_ms=") //$NON-NLS-1$
-                .append(TimeUnit.NANOSECONDS.toMillis(
-                        stats.cacheWriteNanos()))
                 .append(" total_ms=") //$NON-NLS-1$
                 .append(TimeUnit.NANOSECONDS.toMillis(totalNanos))
-                .append(" cache_stored=") //$NON-NLS-1$
-                .append(stats.cacheStored())
                 .append(" cancelled=") //$NON-NLS-1$
                 .append(stats.cancelled())
                 .toString());

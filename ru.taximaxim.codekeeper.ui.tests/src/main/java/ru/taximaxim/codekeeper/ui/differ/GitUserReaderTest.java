@@ -40,6 +40,13 @@ class GitUserReaderTest {
     @TempDir
     Path repository;
 
+    /**
+     * Holds the index cache outside the work tree, as the plugin state
+     * location does, and is removed with the test.
+     */
+    @TempDir
+    Path cacheParent;
+
     @Test
     void requestedPathFilterBoundsLocalStatusWalk() throws Exception {
         Path requested = repository.resolve("requested.sql");
@@ -113,7 +120,7 @@ class GitUserReaderTest {
             Files.writeString(repository.resolve("untracked.sql"), "select 1;");
         }
 
-        Path cacheRoot = repository.resolveSibling("git-author-cache");
+        Path cacheRoot = cacheParent.resolve("git-author-cache");
         LookupResult cold = lookup(cacheRoot);
         LookupResult warm = lookup(cacheRoot);
 
@@ -124,13 +131,13 @@ class GitUserReaderTest {
                 "staged-modified.sql", "*Committed Author",
                 "staged-added.sql", "*",
                 "untracked.sql", "*"), warm.markers());
-        assertEquals(0, cold.stats().cacheHits());
-        assertEquals(3, warm.stats().cacheHits());
-        assertEquals(0, warm.stats().historyResolved());
+        assertEquals(GitAuthorIndexService.Source.FULL, cold.stats().source());
+        assertEquals(GitAuthorIndexService.Source.HIT, warm.stats().source());
+        assertEquals(3, warm.stats().resolved());
     }
 
     @Test
-    void cancelledHistoryDoesNotCreateNegativeCacheEntry() throws Exception {
+    void cancelledRequestLeavesMetadataUntouched() throws Exception {
         Files.writeString(repository.resolve("object.sql"), "select 1;");
         try (Git git = Git.init().setDirectory(repository.toFile()).call()) {
             git.add().addFilepattern(".").call();
@@ -138,29 +145,34 @@ class GitUserReaderTest {
                     .setAuthor("Committed Author", "author@example.com").call();
         }
 
-        Path cacheRoot = repository.resolveSibling("git-author-cache");
+        Path cacheRoot = cacheParent.resolve("git-author-cache");
         Map<String, List<ElementMetaInfo>> cancelled = metadata("object.sql");
+        ElementMetaInfo cancelledMeta = cancelled.get("object.sql").get(0);
+        GitUserReader.HistoryStats cancelledStats;
         try (GitUserReader reader = new GitUserReader(repository)) {
-            reader.parseLastChange(cancelled, new GitAuthorCache(cacheRoot),
-                    () -> true);
+            cancelledStats = reader.parseLastChange(cancelled,
+                    service(cacheRoot), () -> true);
         }
+        assertTrue(cancelledStats.cancelled());
+        assertEquals("", cancelledMeta.getGitUser());
+        assertTrue(cancelled.containsKey("object.sql"));
 
         Map<String, List<ElementMetaInfo>> retry = metadata("object.sql");
         ElementMetaInfo retryMeta = retry.get("object.sql").get(0);
         GitUserReader.HistoryStats stats;
         try (GitUserReader reader = new GitUserReader(repository)) {
-            stats = reader.parseLastChange(retry,
-                    new GitAuthorCache(cacheRoot), () -> false);
+            stats = reader.parseLastChange(retry, service(cacheRoot),
+                    () -> false);
         }
-        assertEquals(0, stats.cacheHits());
-        assertEquals(1, stats.historyResolved());
+        assertEquals(GitAuthorIndexService.Source.FULL, stats.source());
+        assertEquals(1, stats.resolved());
         assertEquals("Committed Author", retryMeta.getGitUser());
     }
 
     @Test
     void headChangeAndBranchSwitchNeverReuseStaleAuthor() throws Exception {
         Files.writeString(repository.resolve("object.sql"), "select 1;");
-        Path cacheRoot = repository.resolveSibling("git-author-cache");
+        Path cacheRoot = cacheParent.resolve("git-author-cache");
         String firstHead;
         try (Git git = Git.init().setDirectory(repository.toFile()).call()) {
             git.add().addFilepattern(".").call();
@@ -176,12 +188,14 @@ class GitUserReaderTest {
                     .setAuthor("Second Author", "second@example.com").call();
             AuthorLookup second = lookupAuthor(cacheRoot);
             assertEquals("Second Author", second.meta().getGitUser());
-            assertEquals(0, second.stats().cacheHits());
+            assertEquals(GitAuthorIndexService.Source.RANGE,
+                    second.stats().source());
 
             git.checkout().setName(firstHead).call();
             AuthorLookup switched = lookupAuthor(cacheRoot);
             assertEquals("First Author", switched.meta().getGitUser());
-            assertEquals(0, switched.stats().cacheHits());
+            assertEquals(GitAuthorIndexService.Source.HIT,
+                    switched.stats().source());
         }
     }
 
@@ -194,21 +208,52 @@ class GitUserReaderTest {
             git.commit().setMessage("initial")
                     .setAuthor("Committed Author", "author@example.com").call();
         }
-        Path cacheRoot = repository.resolveSibling("git-author-cache");
+        Path cacheRoot = cacheParent.resolve("git-author-cache");
         lookupAuthor(cacheRoot);
 
         try (GitUserReader reader = new GitUserReader(repository)) {
-            GitAuthorCache cache = new GitAuthorCache(cacheRoot);
-            Files.write(cache.cacheFile(reader.getGitDirectory()),
+            GitAuthorIndexStore store = new GitAuthorIndexStore(cacheRoot);
+            Files.write(store.cacheFile(reader.getGitDirectory(), ""),
                     new byte[] { 1, 2, 3 });
         }
 
         AuthorLookup recovered = lookupAuthor(cacheRoot);
         assertEquals("Committed Author", recovered.meta().getGitUser());
-        assertEquals(0, recovered.stats().cacheHits());
-        assertEquals(1, recovered.stats().historyResolved());
-        assertEquals("Committed Author",
-                lookupAuthor(cacheRoot).meta().getGitUser());
+        assertEquals(GitAuthorIndexService.Source.FULL,
+                recovered.stats().source());
+        assertEquals(1, recovered.stats().resolved());
+        AuthorLookup hit = lookupAuthor(cacheRoot);
+        assertEquals("Committed Author", hit.meta().getGitUser());
+        assertEquals(GitAuthorIndexService.Source.HIT, hit.stats().source());
+    }
+
+    @Test
+    void projectInSubdirectoryBehindSymlinkFindsAuthors() throws Exception {
+        Path workTree = repository.resolve("repo");
+        Files.createDirectories(workTree.resolve("db"));
+        Files.writeString(workTree.resolve("db/x.sql"), "select 1;");
+        Files.writeString(workTree.resolve("outside.sql"), "select 1;");
+        try (Git git = Git.init().setDirectory(workTree.toFile()).call()) {
+            git.add().addFilepattern(".").call();
+            git.commit().setMessage("initial")
+                    .setAuthor("Nested Author", "nested@example.com").call();
+        }
+        Path link = Files.createSymbolicLink(repository.resolve("link"),
+                workTree);
+        Path cacheRoot = repository.resolve("cache");
+
+        Map<String, List<ElementMetaInfo>> metas = metadata("db/x.sql");
+        ElementMetaInfo meta = metas.get("db/x.sql").get(0);
+        GitUserReader.HistoryStats stats;
+        try (GitUserReader reader = new GitUserReader(link.resolve("db"))) {
+            assertEquals("db", reader.projectPrefix());
+            stats = reader.parseLastChange(metas, service(cacheRoot),
+                    () -> false);
+        }
+
+        assertEquals("Nested Author", meta.getGitUser());
+        assertEquals(1, stats.resolved());
+        assertEquals(GitAuthorIndexService.Source.FULL, stats.source());
     }
 
     private LookupResult lookup(Path cacheRoot) throws Exception {
@@ -225,8 +270,8 @@ class GitUserReaderTest {
         GitUserReader.HistoryStats stats;
         try (GitUserReader reader = new GitUserReader(repository)) {
             reader.parseLocalChanges(metas);
-            stats = reader.parseLastChange(metas,
-                    new GitAuthorCache(cacheRoot), () -> false);
+            stats = reader.parseLastChange(metas, service(cacheRoot),
+                    () -> false);
         }
         Map<String, String> markers = new LinkedHashMap<>();
         all.forEach((path, meta) -> markers.put(path, meta.getGitUser()));
@@ -240,10 +285,20 @@ class GitUserReaderTest {
         GitUserReader.HistoryStats stats;
         try (GitUserReader reader = new GitUserReader(repository)) {
             reader.parseLocalChanges(metas);
-            stats = reader.parseLastChange(metas,
-                    new GitAuthorCache(cacheRoot), () -> false);
+            stats = reader.parseLastChange(metas, service(cacheRoot),
+                    () -> false);
         }
         return new AuthorLookup(meta, stats);
+    }
+
+    /**
+     * Returns a service over the given cache that runs every build on the
+     * calling thread.
+     */
+    private static GitAuthorIndexService service(Path cacheRoot) {
+        return new GitAuthorIndexService(new GitAuthorIndexStore(cacheRoot),
+                (name, task) -> task.accept(() -> false), message -> {
+                });
     }
 
     private static Map<String, List<ElementMetaInfo>> metadata(String path) {
