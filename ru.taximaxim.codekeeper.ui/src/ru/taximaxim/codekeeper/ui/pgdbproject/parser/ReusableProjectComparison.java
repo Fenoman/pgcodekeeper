@@ -607,11 +607,19 @@ public final class ReusableProjectComparison implements AutoCloseable {
                             : null);
             progress.analysisReplayProbe(capturing::isAnalysisReplayed);
             progress.enterPhase(Phase.CORE_LOAD);
-            UIComparisonLoader.LoadedModels loaded =
-                    UIComparisonLoader.loadModels(
-                            new ComparisonLoaderFactories(
-                                    capturing, newFactory),
-                            settings, depth);
+            UIComparisonLoader.LoadedModels loaded;
+            try {
+                loaded = UIComparisonLoader.loadModels(
+                        new ComparisonLoaderFactories(
+                                capturing, newFactory),
+                        settings, depth);
+            } finally {
+                // The probe reaches the project loader and its whole model
+                // through the factory, and the sink lives as long as the job:
+                // a failed job stays in the Progress view until the user
+                // removes it. Only the analysis label of this load reads it.
+                progress.analysisReplayProbe(null);
+            }
             progress.completePhase(Phase.CORE_LOAD);
             if (!(loaded.oldDatabase()
                     instanceof PgDatabase oldDatabase)) {

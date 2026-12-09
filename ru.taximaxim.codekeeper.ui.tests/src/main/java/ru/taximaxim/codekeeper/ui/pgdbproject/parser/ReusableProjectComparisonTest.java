@@ -36,6 +36,8 @@ import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,6 +45,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -85,6 +88,7 @@ import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectInp
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectModelCacheStatus;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectModelFailClosedReason;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.UiStage;
+import ru.taximaxim.codekeeper.ui.utils.GetChangesProgressSink;
 import ru.taximaxim.codekeeper.ui.utils.UIMonitor;
 
 class ReusableProjectComparisonTest {
@@ -1094,6 +1098,45 @@ class ReusableProjectComparisonTest {
     }
 
     @Test
+    void coldFailureLeavesNoProjectLoaderInTheProgressSink(
+            @TempDir Path root) throws Exception {
+        // A failed job stays in the Progress view until the user removes it,
+        // and its telemetry keeps the progress sink of the run reachable.
+        // Nothing the sink refers to may hold the project model of that run.
+        var monitor = new NullProgressMonitor();
+        IProject project = createProject(
+                root.resolve("cold-failure-sink"), monitor);
+        var sink = new GetChangesProgressSink();
+        var telemetry = mock(
+                EclipseComparisonTelemetry.class);
+        when(telemetry.progress()).thenReturn(sink);
+        var loaders = new CopyOnWriteArrayList<
+                WeakReference<IProjectLoader>>();
+        try (var reusable = new ReusableProjectComparison()) {
+            writeProject(project);
+            IDatabaseProvider provider = recordProjectLoaders(
+                    new PgDatabaseProvider(), loaders);
+
+            assertThrows(IOException.class, () -> reusable.load(
+                    project, DatabaseType.PG, provider,
+                    project.getLocation().toFile().toPath(),
+                    LoaderFactories.of(settings -> {
+                        throw new IOException("expected");
+                    }),
+                    settings(monitor, telemetry),
+                    "project", "remote", monitor, false));
+
+            assertFalse(loaders.isEmpty(),
+                    "the run created no project loader");
+            assertTrue(collected(loaders),
+                    "a project loader of the failed run is still reachable");
+            Reference.reachabilityFence(sink);
+        } finally {
+            cleanup(project, new NullProgressMonitor());
+        }
+    }
+
+    @Test
     void oneTimePreferencesBypassReusablePipeline(
             @TempDir Path root) throws Exception {
         var monitor = new NullProgressMonitor();
@@ -1639,6 +1682,46 @@ class ReusableProjectComparisonTest {
         CoreSettings settings = settings(monitor);
         settings.setComparisonTelemetry(telemetry);
         return settings;
+    }
+
+    private static IDatabaseProvider recordProjectLoaders(
+            PgDatabaseProvider delegate,
+            Collection<WeakReference<IProjectLoader>> loaders)
+            throws Exception {
+        IDatabaseProvider provider = mock(IDatabaseProvider.class);
+        when(provider.getProjectLoader(
+                any(Path.class), any(ISettings.class),
+                anyCollection(), anyCollection(),
+                anyCollection(), any(Path.class)))
+                .thenAnswer(invocation -> {
+                    IProjectLoader real = delegate.getProjectLoader(
+                            invocation.getArgument(0),
+                            invocation.getArgument(1),
+                            invocation.getArgument(2),
+                            invocation.getArgument(3),
+                            invocation.getArgument(4),
+                            invocation.getArgument(5));
+                    loaders.add(new WeakReference<>(real));
+                    return real;
+                });
+        return provider;
+    }
+
+    /**
+     * Waits for the garbage collector to clear every reference, which it can
+     * only do once nothing strongly reachable refers to the object any more.
+     */
+    private static boolean collected(
+            Collection<? extends WeakReference<?>> references)
+            throws InterruptedException {
+        for (int attempt = 0; attempt < 50; attempt++) {
+            if (references.stream().allMatch(ref -> ref.refersTo(null))) {
+                return true;
+            }
+            System.gc();
+            Thread.sleep(20);
+        }
+        return false;
     }
 
     private static ILoaderFactory remoteFactory(
