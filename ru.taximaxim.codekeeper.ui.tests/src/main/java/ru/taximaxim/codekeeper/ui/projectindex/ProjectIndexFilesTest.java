@@ -114,6 +114,90 @@ class ProjectIndexFilesTest {
     }
 
     @Test
+    void patchedStampsReplaceParsedPathsAndKeepTheRest(
+            @TempDir Path temp) throws Exception {
+        Path project = Files.createDirectories(temp.resolve("project"));
+        Path kept = write(project.resolve("SCHEMA/app/TABLE/kept.sql"), "kept");
+        Path edited = write(project.resolve("SCHEMA/app/TABLE/edited.sql"), "edited text");
+        Path added = write(project.resolve("SCHEMA/app/TABLE/added.sql"), "added");
+        var resolver = (ProjectIndexPathResolver) path ->
+                project.resolve(path.relativePath()).toString();
+        var current = ProjectIndexFiles.inspect(
+                List.of(added, edited, kept), project, project, path -> 7);
+        var keptStamp = new ProjectFileStamp(ref("SCHEMA/app/TABLE/kept.sql"),
+                1, 4, 2, sha256("kept"));
+        var previous = List.of(
+                keptStamp,
+                new ProjectFileStamp(ref("SCHEMA/app/TABLE/edited.sql"),
+                        1, 6, 2, sha256("edited")),
+                new ProjectFileStamp(ref("SCHEMA/app/TABLE/gone.sql"),
+                        1, 4, 2, sha256("gone")));
+
+        var stamps = ProjectIndexFiles.patchedStamps(previous, current,
+                java.util.Set.of(ref("SCHEMA/app/TABLE/edited.sql"),
+                        ref("SCHEMA/app/TABLE/added.sql")),
+                List.of(fingerprint(edited, "edited text"),
+                        fingerprint(added, "added")),
+                resolver).orElseThrow();
+
+        Assertions.assertEquals(current.stream().map(file -> file.path()).toList(),
+                stamps.stream().map(ProjectFileStamp::path).toList(),
+                "stamps follow the current enumeration");
+        var byPath = new java.util.HashMap<IndexPathRef, ProjectFileStamp>();
+        stamps.forEach(stamp -> byPath.put(stamp.path(), stamp));
+        Assertions.assertEquals(keptStamp, byPath.get(ref("SCHEMA/app/TABLE/kept.sql")),
+                "an unparsed path keeps its previous stamp");
+        var editedStamp = byPath.get(ref("SCHEMA/app/TABLE/edited.sql"));
+        Assertions.assertArrayEquals(sha256("edited text"), editedStamp.contentSha256());
+        Assertions.assertEquals(11, editedStamp.size());
+        Assertions.assertEquals(7, editedStamp.eclipseModificationStamp());
+        Assertions.assertArrayEquals(sha256("added"),
+                byPath.get(ref("SCHEMA/app/TABLE/added.sql")).contentSha256());
+    }
+
+    @Test
+    void patchedStampsRejectAnUnknownCurrentFile(@TempDir Path temp) throws Exception {
+        Path project = Files.createDirectories(temp.resolve("project"));
+        Path known = write(project.resolve("known.sql"), "known");
+        Path unknown = write(project.resolve("unknown.sql"), "unknown");
+        var resolver = (ProjectIndexPathResolver) path ->
+                project.resolve(path.relativePath()).toString();
+        var current = ProjectIndexFiles.inspect(
+                List.of(known, unknown), project, project, path -> 1);
+        var previous = List.of(new ProjectFileStamp(ref("known.sql"),
+                1, 5, 1, sha256("known")));
+
+        Assertions.assertTrue(ProjectIndexFiles.patchedStamps(previous, current,
+                java.util.Set.of(), List.of(), resolver).isEmpty(),
+                "a current file that is neither parsed nor previously stamped");
+        Assertions.assertTrue(ProjectIndexFiles.patchedStamps(previous, current,
+                java.util.Set.of(ref("unknown.sql")), List.of(), resolver).isEmpty(),
+                "a parsed file without a fingerprint");
+    }
+
+    @Test
+    void patchedStampsRejectAnUnusedFingerprint(@TempDir Path temp) throws Exception {
+        Path project = Files.createDirectories(temp.resolve("project"));
+        Path known = write(project.resolve("known.sql"), "known");
+        Path stray = write(project.resolve("stray.sql"), "stray");
+        var resolver = (ProjectIndexPathResolver) path ->
+                project.resolve(path.relativePath()).toString();
+        var current = ProjectIndexFiles.inspect(
+                List.of(known), project, project, path -> 1);
+        var previous = List.of(new ProjectFileStamp(ref("known.sql"),
+                1, 5, 1, sha256("known")));
+
+        Assertions.assertTrue(ProjectIndexFiles.patchedStamps(previous, current,
+                java.util.Set.of(ref("known.sql")),
+                List.of(fingerprint(known, "known"), fingerprint(stray, "stray")),
+                resolver).isEmpty());
+        Assertions.assertTrue(ProjectIndexFiles.patchedStamps(previous, current,
+                java.util.Set.of(), List.of(fingerprint(known, "known")),
+                resolver).isEmpty(),
+                "a fingerprint of a path that was not parsed");
+    }
+
+    @Test
     void inspectsBothRootsAndHashesInBoundedOrder(@TempDir Path temp)
             throws Exception {
         Path project = Files.createDirectories(temp.resolve("project"));
@@ -236,6 +320,10 @@ class ProjectIndexFilesTest {
         Assertions.assertThrows(java.io.IOException.class,
                 () -> reader.sha256(current.get(1)));
         Assertions.assertArrayEquals(sha256(""), reader.sha256(current.get(2)));
+    }
+
+    private static IndexPathRef ref(String relativePath) {
+        return new IndexPathRef(IndexPathOrigin.PROJECT, relativePath);
     }
 
     private static Path write(Path path, String value) throws Exception {

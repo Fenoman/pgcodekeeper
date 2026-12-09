@@ -15,11 +15,13 @@
  *******************************************************************************/
 package ru.taximaxim.codekeeper.ui.pgdbproject.parser;
 
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.WeakHashMap;
 import java.util.function.Predicate;
 
@@ -91,6 +93,37 @@ final class ProjectComparisonModelCache<T extends AutoCloseable>
                 close = entry;
             }
         }
+        closeEntry(close);
+    }
+
+    /**
+     * Records project files that changed after the retained model was loaded.
+     * Paths collect while an editor still displays the model, so the next
+     * comparison can replace exactly their objects. More paths than the
+     * limit retire the model, as a full load is cheaper then.
+     *
+     * @param paths project-relative paths of changed input files
+     * @param limit largest number of collected paths the model survives
+     */
+    void markChanged(Collection<String> paths, int limit) {
+        Objects.requireNonNull(paths, "paths"); //$NON-NLS-1$
+        Entry<T> close = null;
+        synchronized (this) {
+            if (closed || retained == null || retained.retired) {
+                return;
+            }
+            retained.changedPaths.addAll(paths);
+            if (retained.changedPaths.size() <= limit) {
+                return;
+            }
+            retained.retired = true;
+            retained.changedPaths.clear();
+            if (!retained.leased) {
+                close = retained;
+                retained = null;
+            }
+        }
+        forgetRetaining();
         closeEntry(close);
     }
 
@@ -288,11 +321,57 @@ final class ProjectComparisonModelCache<T extends AutoCloseable>
 
         T model() {
             synchronized (ProjectComparisonModelCache.this) {
-                if (closed) {
-                    throw new IllegalStateException(
-                            "Project comparison model lease is closed"); //$NON-NLS-1$
-                }
+                checkOpen();
                 return entry.model;
+            }
+        }
+
+        /**
+         * Takes the paths marked since the model was loaded or last patched.
+         *
+         * @return sorted, unmodifiable paths, empty when nothing changed
+         */
+        Set<String> takeChangedPaths() {
+            synchronized (ProjectComparisonModelCache.this) {
+                checkOpen();
+                var taken = new TreeSet<>(entry.changedPaths);
+                entry.changedPaths.clear();
+                return Collections.unmodifiableSortedSet(taken);
+            }
+        }
+
+        /**
+         * Returns taken paths when the comparison that took them stopped
+         * before it changed the model.
+         *
+         * @param paths paths taken by {@link #takeChangedPaths()}
+         */
+        void restoreChangedPaths(Collection<String> paths) {
+            synchronized (ProjectComparisonModelCache.this) {
+                if (!entry.retired) {
+                    entry.changedPaths.addAll(paths);
+                }
+            }
+        }
+
+        /**
+         * Makes the next lease serve another model. The previous model is not
+         * closed: the new one owns the same object graph.
+         *
+         * @param model model that replaces the leased one
+         */
+        void replaceModel(T model) {
+            Objects.requireNonNull(model, "model"); //$NON-NLS-1$
+            synchronized (ProjectComparisonModelCache.this) {
+                checkOpen();
+                entry.model = model;
+            }
+        }
+
+        private void checkOpen() {
+            if (closed) {
+                throw new IllegalStateException(
+                        "Project comparison model lease is closed"); //$NON-NLS-1$
             }
         }
 
@@ -305,7 +384,8 @@ final class ProjectComparisonModelCache<T extends AutoCloseable>
     private static final class Entry<T extends AutoCloseable> {
 
         private final Object key;
-        private final T model;
+        private final Set<String> changedPaths = new TreeSet<>();
+        private T model;
         private boolean leased;
         private boolean retired;
         private boolean resourceClosed;

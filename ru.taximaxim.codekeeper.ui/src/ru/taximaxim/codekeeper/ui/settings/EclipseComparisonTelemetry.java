@@ -20,6 +20,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.regex.Pattern;
 
 import org.pgcodekeeper.core.telemetry.ComparisonCancellationDrainTelemetry;
 import org.pgcodekeeper.core.telemetry.ComparisonStageTelemetry;
@@ -91,11 +92,33 @@ public final class EclipseComparisonTelemetry implements IComparisonTelemetry {
          * request for anything else bypasses it before the cache is even
          * consulted.
          */
-        STRUCTURAL_ONLY("structural_only"); //$NON-NLS-1$
+        STRUCTURAL_ONLY("structural_only"), //$NON-NLS-1$
+        /** The core declined to replace the objects of the changed files. */
+        PATCH_REFUSED("patch_refused"), //$NON-NLS-1$
+        /** Replacing the objects of the changed files failed unexpectedly. */
+        PATCH_FAILED("patch_failed"); //$NON-NLS-1$
 
         private final String wireName;
 
         ProjectModelFailClosedReason(String wireName) {
+            this.wireName = wireName;
+        }
+
+        @Override
+        public String toString() {
+            return wireName;
+        }
+    }
+
+    /** Outcome of replacing the objects of changed files in a retained model. */
+    public enum ProjectModelPatchOutcome {
+        APPLIED("applied"), //$NON-NLS-1$
+        REFUSED("refused"), //$NON-NLS-1$
+        FAILED("failed"); //$NON-NLS-1$
+
+        private final String wireName;
+
+        ProjectModelPatchOutcome(String wireName) {
             this.wireName = wireName;
         }
 
@@ -147,6 +170,8 @@ public final class EclipseComparisonTelemetry implements IComparisonTelemetry {
     }
 
     private static final int MAX_READER_NAME_LENGTH = 128;
+    private static final Pattern PATCH_REASON =
+            Pattern.compile("[a-z_]{1,32}"); //$NON-NLS-1$
 
     private final UUID runId;
     private final Consumer<String> logger;
@@ -220,6 +245,33 @@ public final class EclipseComparisonTelemetry implements IComparisonTelemetry {
                         .formatted(status, reason,
                                 Math.max(0L, filesInspected),
                                 Math.max(0L, filesHashed), elapsedNanos));
+    }
+
+    /**
+     * Publishes one attempt to replace the objects of changed files in the
+     * retained project model.
+     *
+     * @param outcome           whether the replacement was applied
+     * @param reason            lowercase reason word, never a file path. A
+     *                          reason outside that vocabulary drops the event
+     * @param files             number of changed, added and removed files
+     * @param statementsRemoved top-level objects taken out of the model
+     * @param statementsAdded   top-level objects put into the model
+     * @param startNanos        timer started before the attempt
+     */
+    public void projectModelPatchFinished(ProjectModelPatchOutcome outcome,
+            String reason, int files, int statementsRemoved,
+            int statementsAdded, long startNanos) {
+        if (outcome == null || reason == null
+                || !PATCH_REASON.matcher(reason).matches()) {
+            return;
+        }
+        long elapsedNanos = elapsedSince(startNanos);
+        publish(("project_model_patch_finished outcome=%s reason=%s files=%d" //$NON-NLS-1$
+                + " statements_removed=%d statements_added=%d elapsed_nanos=%d") //$NON-NLS-1$
+                        .formatted(outcome, reason, Math.max(0, files),
+                                Math.max(0, statementsRemoved),
+                                Math.max(0, statementsAdded), elapsedNanos));
     }
 
     /**

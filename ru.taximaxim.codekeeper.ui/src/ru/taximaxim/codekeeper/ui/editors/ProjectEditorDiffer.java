@@ -568,23 +568,27 @@ public final class ProjectEditorDiffer extends EditorPart
     }
 
     private void handleChangeProject(IResourceDelta rootDelta) {
-        boolean comparisonInputChanged;
+        ProjectInputDeltaPolicy.Classification change;
         try {
-            comparisonInputChanged = ProjectInputDeltaPolicy
-                    .affectsComparison(rootDelta, getProject());
+            change = ProjectInputDeltaPolicy.classify(rootDelta, getProject());
         } catch (CoreException | RuntimeException ex) {
             Log.log(ex);
-            comparisonInputChanged = true;
+            change = new ProjectInputDeltaPolicy.Reset();
         }
 
-        if (!comparisonInputChanged) {
+        if (change instanceof ProjectInputDeltaPolicy.None) {
             return;
         }
 
-        // The cached model was built from the previous bytes either way, so it
-        // is retired even for a self-inflicted delta. The warm validator then
-        // rejects it and the run falls back to a cold load of the new bytes.
-        reusableProjectComparison.invalidate();
+        // The cached model was built from the previous bytes either way, even
+        // for a self-inflicted delta. Changed SQL files are marked, and the
+        // next structural comparison replaces their objects in the model. Any
+        // other change retires the model, and the run loads the project cold.
+        if (change instanceof ProjectInputDeltaPolicy.Paths paths) {
+            reusableProjectComparison.markChanged(paths.projectRelativePaths());
+        } else {
+            reusableProjectComparison.invalidate();
+        }
 
         if (Thread.currentThread() == selfRefreshThread.get()) {
             // Our own refreshLocal published these bytes into the workspace.
@@ -1629,7 +1633,11 @@ public final class ProjectEditorDiffer extends EditorPart
                     .ifPresent(message -> showNotificationArea(
                             true, message,
                             activeComparisonCancelled));
-            resetInvalidatingProjectModel();
+            // handleChangeProject has already marked the changed SQL files or
+            // retired the model, so only the displayed comparison goes here.
+            // Retiring the model again would drop the marks and turn every
+            // save or transfer into a cold load.
+            reset();
         }
     }
 

@@ -213,6 +213,42 @@ class EclipseComparisonTelemetryTest {
     }
 
     @Test
+    void patchEventCarriesEveryField() {
+        List<String> lines = new ArrayList<>();
+        var clock = new AtomicLong(5_000);
+        var telemetry = new EclipseComparisonTelemetry(
+                RUN_ID, lines::add, clock::get);
+
+        long start = telemetry.startTimer();
+        clock.set(5_040);
+        telemetry.projectModelPatchFinished(
+                EclipseComparisonTelemetry.ProjectModelPatchOutcome.APPLIED,
+                "none", 3, 12, 14, start); //$NON-NLS-1$
+        telemetry.projectModelPatchFinished(
+                EclipseComparisonTelemetry.ProjectModelPatchOutcome.REFUSED,
+                "schema_file", 1, -1, -2, start); //$NON-NLS-1$
+        telemetry.projectModelPatchFinished(
+                EclipseComparisonTelemetry.ProjectModelPatchOutcome.FAILED,
+                "SCHEMA/app/TABLE/item.sql", 1, 0, 0, start); //$NON-NLS-1$
+        telemetry.projectModelPatchFinished(null, "none", 1, 0, 0, start); //$NON-NLS-1$
+
+        Assertions.assertEquals(List.of(
+                prefix(1) + "project_model_patch_finished outcome=applied" //$NON-NLS-1$
+                        + " reason=none files=3 statements_removed=12" //$NON-NLS-1$
+                        + " statements_added=14 elapsed_nanos=40", //$NON-NLS-1$
+                prefix(2) + "project_model_patch_finished outcome=refused" //$NON-NLS-1$
+                        + " reason=schema_file files=1 statements_removed=0" //$NON-NLS-1$
+                        + " statements_added=0 elapsed_nanos=40"), //$NON-NLS-1$
+                lines, "a reason outside the closed vocabulary is never published");
+        Assertions.assertArrayEquals(new String[] {
+                "applied", "refused", "failed" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        }, java.util.Arrays.stream(
+                EclipseComparisonTelemetry.ProjectModelPatchOutcome.values())
+                .map(Object::toString)
+                .toArray(String[]::new));
+    }
+
+    @Test
     void emitsExactProjectInputChangeStageWithoutFilePaths() {
         List<String> lines = new ArrayList<>();
         var telemetry = new EclipseComparisonTelemetry(
@@ -267,7 +303,7 @@ class EclipseComparisonTelemetryTest {
                 "none", "input_changed", "profile_changed", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 "version_mismatch", "libraries", "one_time", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 "unsupported", "no_model", "cancelled", "stale", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                "structural_only" //$NON-NLS-1$
+                "structural_only", "patch_refused", "patch_failed" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         }, java.util.Arrays.stream(
                 EclipseComparisonTelemetry.ProjectModelFailClosedReason
                         .values())

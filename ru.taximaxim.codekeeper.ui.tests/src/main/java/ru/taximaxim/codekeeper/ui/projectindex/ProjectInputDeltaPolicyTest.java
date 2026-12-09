@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.util.List;
+import java.util.Set;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResource;
@@ -37,6 +38,10 @@ import org.eclipse.core.runtime.Path;
 import org.eclipse.core.runtime.Status;
 import org.junit.jupiter.api.Test;
 
+import ru.taximaxim.codekeeper.ui.projectindex.ProjectInputDeltaPolicy.Classification;
+import ru.taximaxim.codekeeper.ui.projectindex.ProjectInputDeltaPolicy.None;
+import ru.taximaxim.codekeeper.ui.projectindex.ProjectInputDeltaPolicy.Paths;
+import ru.taximaxim.codekeeper.ui.projectindex.ProjectInputDeltaPolicy.Reset;
 import ru.taximaxim.codekeeper.ui.utils.ProjectUtils;
 
 class ProjectInputDeltaPolicyTest {
@@ -244,6 +249,74 @@ class ProjectInputDeltaPolicyTest {
                             sql, unreadableNature),
                     failure.sqlPath());
         }
+    }
+
+    @Test
+    void sqlContentChangeYieldsItsPath() throws Exception {
+        assertEquals(new Paths(Set.of("SCHEMA/app/TABLE/item.sql")), //$NON-NLS-1$
+                classify(file("SCHEMA/app/TABLE/item.sql", CHANGED, CONTENT | MARKERS))); //$NON-NLS-1$
+    }
+
+    @Test
+    void addedAndRemovedSqlFilesYieldTheirPaths() throws Exception {
+        IResourceDelta added = file("SCHEMA/app/TABLE/new.sql", ADDED, 0); //$NON-NLS-1$
+        IResourceDelta removed = file("SCHEMA/app/FUNCTION/old.sql", REMOVED, 0); //$NON-NLS-1$
+
+        assertEquals(new Paths(Set.of("SCHEMA/app/TABLE/new.sql", //$NON-NLS-1$
+                "SCHEMA/app/FUNCTION/old.sql")), //$NON-NLS-1$
+                classify(projectDelta(added, removed)));
+    }
+
+    @Test
+    void moveResets() throws Exception {
+        assertEquals(new Reset(), classify(file("SCHEMA/app/TABLE/a.sql", //$NON-NLS-1$
+                REMOVED, MOVED_TO)));
+        assertEquals(new Reset(), classify(file("SCHEMA/app/TABLE/b.sql", //$NON-NLS-1$
+                ADDED, MOVED_FROM)));
+    }
+
+    @Test
+    void encodingChangeResets() throws Exception {
+        assertEquals(new Reset(), classify(file("SCHEMA/app/TABLE/item.sql", //$NON-NLS-1$
+                CHANGED, ENCODING)));
+        assertEquals(new Reset(), classify(file("SCHEMA/app/TABLE/item.sql", //$NON-NLS-1$
+                CHANGED, CONTENT | ENCODING)));
+    }
+
+    @Test
+    void folderLifecycleResets() throws Exception {
+        assertEquals(new Reset(), classify(folder("SCHEMA/new", ADDED, 0))); //$NON-NLS-1$
+        assertEquals(new Reset(), classify(folder("SCHEMA/app/VIEW", REMOVED, 0))); //$NON-NLS-1$
+    }
+
+    @Test
+    void configurationInputResets() throws Exception {
+        assertEquals(new Reset(), classify(file(".pgcodekeeper", CHANGED, CONTENT))); //$NON-NLS-1$
+    }
+
+    @Test
+    void oneResetElementResetsTheWholeDelta() throws Exception {
+        IResourceDelta sql = file("SCHEMA/app/TABLE/item.sql", CHANGED, CONTENT); //$NON-NLS-1$
+        IResourceDelta ignore = file(".pgcodekeeperignore", CHANGED, CONTENT); //$NON-NLS-1$
+
+        assertEquals(new Reset(), classify(projectDelta(sql, ignore)));
+        assertEquals(new Reset(), classify(projectDelta(ignore, sql)));
+    }
+
+    @Test
+    void harmlessOnlyDeltaIsNone() throws Exception {
+        assertEquals(new None(), classify(file("SCHEMA/app/TABLE/item.sql", //$NON-NLS-1$
+                CHANGED, MARKERS)));
+        assertEquals(new None(), classify(file("docs/guide.sql", CHANGED, CONTENT))); //$NON-NLS-1$
+    }
+
+    private static Classification classify(IResourceDelta delta) throws CoreException {
+        return ProjectInputDeltaPolicy.classify(delta, TARGET, DIRECTORIES);
+    }
+
+    private static IResourceDelta projectDelta(IResourceDelta... children) {
+        IResourceDelta project = delta("", CHANGED, 0, TARGET, children); //$NON-NLS-1$
+        return delta("", CHANGED, 0, resource("", ROOT), project); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     private static boolean affects(IResourceDelta delta) throws CoreException {

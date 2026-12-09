@@ -138,6 +138,68 @@ public final class ProjectIndexFiles {
                 : Optional.empty();
     }
 
+    /**
+     * Builds the stamps of a retained model after the objects of some files
+     * were replaced in it.
+     *
+     * @param previous     stamps the retained model was validated against
+     * @param current      files the loader enumerates now, in loader order
+     * @param parsed       paths whose objects were replaced from fresh parses
+     * @param fingerprints fingerprints captured while those files were parsed
+     * @param resolver     maps an index path to the path the loader read
+     * @return stamps in {@code current} order, or empty when a current file
+     *         is neither parsed nor previously stamped, a parsed file has no
+     *         fingerprint or a fingerprint belongs to no parsed file
+     */
+    public static Optional<List<ProjectFileStamp>> patchedStamps(
+            List<ProjectFileStamp> previous,
+            List<CurrentFile> current,
+            Set<IndexPathRef> parsed,
+            List<ProjectInputFingerprint> fingerprints,
+            ProjectIndexPathResolver resolver) {
+        Objects.requireNonNull(previous, "previous");
+        Objects.requireNonNull(current, "current");
+        Objects.requireNonNull(parsed, "parsed");
+        Objects.requireNonNull(fingerprints, "fingerprints");
+        Objects.requireNonNull(resolver, "resolver");
+        Map<IndexPathRef, ProjectFileStamp> stamped = new HashMap<>(previous.size());
+        for (ProjectFileStamp stamp : previous) {
+            stamped.put(stamp.path(), stamp);
+        }
+        Map<Path, ProjectInputFingerprint> byPath = new HashMap<>(fingerprints.size());
+        for (ProjectInputFingerprint fingerprint : fingerprints) {
+            if (byPath.put(fingerprint.path().toAbsolutePath().normalize(),
+                    fingerprint) != null) {
+                return Optional.empty();
+            }
+        }
+        List<ProjectFileStamp> result = new ArrayList<>(current.size());
+        for (CurrentFile file : current) {
+            if (parsed.contains(file.path())) {
+                ProjectInputFingerprint fingerprint = byPath.remove(
+                        Path.of(resolver.resolve(file.path()))
+                                .toAbsolutePath().normalize());
+                if (fingerprint == null) {
+                    return Optional.empty();
+                }
+                result.add(new ProjectFileStamp(file.path(),
+                        file.eclipseModificationStamp(),
+                        fingerprint.byteCount(),
+                        file.lastModifiedMillis(),
+                        fingerprint.sha256()));
+            } else {
+                ProjectFileStamp stamp = stamped.get(file.path());
+                if (stamp == null) {
+                    return Optional.empty();
+                }
+                result.add(stamp);
+            }
+        }
+        return byPath.isEmpty()
+                ? Optional.of(List.copyOf(result))
+                : Optional.empty();
+    }
+
     public static byte[] sha256(CurrentFile file,
             ProjectIndexPathResolver resolver, BooleanSupplier cancelled)
             throws IOException, InterruptedException {

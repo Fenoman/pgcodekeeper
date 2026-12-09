@@ -24,6 +24,7 @@ import static org.eclipse.core.resources.IResourceDelta.*;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeSet;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResource;
@@ -58,29 +59,68 @@ public final class ProjectInputDeltaPolicy {
     private ProjectInputDeltaPolicy() {
     }
 
+    /**
+     * What a workspace delta means for a retained comparison model.
+     */
+    public sealed interface Classification permits None, Reset, Paths {
+    }
+
+    /** Nothing a comparison reads changed. */
+    public record None() implements Classification {
+    }
+
+    /** A change that a retained model cannot absorb file by file. */
+    public record Reset() implements Classification {
+    }
+
+    /**
+     * Only the content of these SQL files changed, or they were added or
+     * removed.
+     *
+     * @param projectRelativePaths canonical project-relative paths
+     */
+    public record Paths(Set<String> projectRelativePaths) implements Classification {
+
+        public Paths {
+            projectRelativePaths = Set.copyOf(projectRelativePaths);
+        }
+    }
+
     public static boolean affectsComparison(IResourceDelta root,
             IProject project) throws CoreException {
-        if (root == null || project == null) {
-            return true;
-        }
-        return affectsComparison(root, project,
-                ProjectUtils.getProjectDirNamesChecked(project));
+        return !(classify(root, project) instanceof None);
     }
 
     static boolean affectsComparison(IResourceDelta root,
             IProject project, List<String> projectDirNames)
             throws CoreException {
-        if (root == null || project == null || projectDirNames == null) {
-            return true;
+        return !(classify(root, project, projectDirNames) instanceof None);
+    }
+
+    public static Classification classify(IResourceDelta root,
+            IProject project) throws CoreException {
+        if (root == null || project == null) {
+            return new Reset();
         }
-        boolean[] result = { false };
+        return classify(root, project,
+                ProjectUtils.getProjectDirNamesChecked(project));
+    }
+
+    static Classification classify(IResourceDelta root,
+            IProject project, List<String> projectDirNames)
+            throws CoreException {
+        if (root == null || project == null || projectDirNames == null) {
+            return new Reset();
+        }
+        Set<String> paths = new TreeSet<>();
+        boolean[] reset = { false };
         root.accept(delta -> {
-            if (result[0]) {
+            if (reset[0]) {
                 return false;
             }
             IResource resource = delta.getResource();
             if (resource == null) {
-                result[0] = true;
+                reset[0] = true;
                 return false;
             }
             int resourceType = resource.getType();
@@ -91,23 +131,57 @@ public final class ProjectInputDeltaPolicy {
                     return false;
                 }
                 if (resourceProject == null) {
-                    result[0] = true;
+                    reset[0] = true;
                     return false;
                 }
             }
             IPath path = delta.getProjectRelativePath();
             if (path == null) {
-                result[0] = true;
+                reset[0] = true;
                 return false;
             }
             if (isRelevant(delta, path, resourceType,
                     projectDirNames)) {
-                result[0] = true;
-                return false;
+                String patchable = patchablePath(delta, path, resourceType);
+                if (patchable == null) {
+                    reset[0] = true;
+                    return false;
+                }
+                paths.add(patchable);
             }
             return true;
         });
-        return result[0];
+        if (reset[0]) {
+            return new Reset();
+        }
+        return paths.isEmpty() ? new None() : new Paths(paths);
+    }
+
+    /**
+     * Returns the path of a relevant SQL input file whose change a retained
+     * model can absorb: added or removed in place, or changed in content
+     * alone. Moves, encoding changes and everything else return null.
+     */
+    private static String patchablePath(IResourceDelta delta, IPath path,
+            int resourceType) {
+        if (resourceType != FILE) {
+            return null;
+        }
+        String relativePath = path.toPortableString().replace('\\', '/');
+        if (isConfigurationInput(relativePath)) {
+            return null;
+        }
+        int kind = delta.getKind();
+        if (kind != ADDED && kind != REMOVED && kind != CHANGED
+                || (delta.getFlags() & ~(CONTENT | HARMLESS_FLAGS)) != 0) {
+            return null;
+        }
+        try {
+            return new IndexPathRef(IndexPathOrigin.PROJECT, relativePath)
+                    .relativePath();
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
     }
 
     public static boolean isConfigurationInput(String relativePath) {

@@ -17,11 +17,15 @@ package ru.taximaxim.codekeeper.ui.pgdbproject.parser;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -41,10 +45,13 @@ import org.pgcodekeeper.core.database.api.loader.ILoaderFactory;
 import org.pgcodekeeper.core.database.api.loader.IProjectLoader;
 import org.pgcodekeeper.core.database.api.loader.ProjectInputFingerprint;
 import org.pgcodekeeper.core.database.base.loader.LoaderFactories;
+import org.pgcodekeeper.core.database.pg.loader.PgProjectModelPatch;
+import org.pgcodekeeper.core.database.pg.loader.PgProjectModelPatcher;
 import org.pgcodekeeper.core.database.pg.loader.PreanalyzedProjectLoader;
 import org.pgcodekeeper.core.database.pg.loader.PreloadedStructuralProjectLoader;
 import org.pgcodekeeper.core.database.pg.routine.ReusableProjectRoutineBodySnapshot;
 import org.pgcodekeeper.core.database.pg.schema.PgDatabase;
+import org.pgcodekeeper.core.monitor.IMonitor;
 import org.pgcodekeeper.core.settings.ISettings;
 import org.pgcodekeeper.core.settings.ProjectFileFilter;
 
@@ -55,6 +62,7 @@ import ru.taximaxim.codekeeper.ui.localizations.Messages;
 import ru.taximaxim.codekeeper.ui.pgdbproject.parser.ProjectComparisonProfile.EffectiveVersion;
 import ru.taximaxim.codekeeper.ui.projectindex.IndexPathRef;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectFileStamp;
+import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexFiles;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexSupportPolicy;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexWarmValidator.Result;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexWarmValidator.CurrentFile;
@@ -63,6 +71,7 @@ import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectAna
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectInputChangeStage;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectModelCacheStatus;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectModelFailClosedReason;
+import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectModelPatchOutcome;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.UiStage;
 import ru.taximaxim.codekeeper.ui.utils.GetChangesProgressSink;
 import ru.taximaxim.codekeeper.ui.utils.GetChangesProgressSink.Phase;
@@ -78,8 +87,37 @@ import ru.taximaxim.codekeeper.ui.utils.UIMonitor;
  */
 public final class ReusableProjectComparison implements AutoCloseable {
 
+    /**
+     * Largest number of changed files whose objects a comparison replaces in
+     * the retained model. More changes retire the model.
+     */
+    static final int MAX_PATCH_PATHS = 64;
+
     private final ProjectComparisonModelCache<ReusableModel> cache =
             new ProjectComparisonModelCache<>();
+    private final ModelPatcher patcher;
+
+    /**
+     * Replaces the objects of the given files in a retained project model.
+     */
+    @FunctionalInterface
+    interface ModelPatcher {
+
+        PgProjectModelPatch patch(Path projectRoot, ISettings settings,
+                PgDatabase model, ReusableProjectRoutineBodySnapshot routines,
+                List<Path> parse, List<Path> delete, IMonitor monitor)
+                throws IOException, InterruptedException;
+    }
+
+    public ReusableProjectComparison() {
+        this((projectRoot, settings, model, routines, parse, delete, monitor) ->
+                new PgProjectModelPatcher(projectRoot, settings)
+                        .patch(model, routines, parse, delete, monitor));
+    }
+
+    ReusableProjectComparison(ModelPatcher patcher) {
+        this.patcher = Objects.requireNonNull(patcher, "patcher"); //$NON-NLS-1$
+    }
 
     /**
      * Runs the reusable PostgreSQL path when it is safe for the current
@@ -351,6 +389,16 @@ public final class ReusableProjectComparison implements AutoCloseable {
         cache.invalidateRetained();
     }
 
+    /**
+     * Records project input files that changed after the retained model was
+     * loaded. The next structural comparison replaces their objects.
+     *
+     * @param projectRelativePaths project-relative paths of changed SQL files
+     */
+    public void markChanged(Collection<String> projectRelativePaths) {
+        cache.markChanged(projectRelativePaths, MAX_PATCH_PATHS);
+    }
+
     private Optional<PreparedComparison> tryWarm(
             ProjectComparisonModelCache<ReusableModel>.Lease modelLease,
             PgDbParser parser,
@@ -376,13 +424,29 @@ public final class ReusableProjectComparison implements AutoCloseable {
             // A warm run validates hashes instead of parsing the project, so
             // the plan must stop weighting the load like a cold one.
             progress.profile(Profile.WARM);
-            ReusableModel model = modelLease.model();
+            ReusableModel retained = modelLease.model();
             mutationLease = parser.acquireProjectMutationLease();
-            if (depth == ComparisonDepth.STRUCTURAL_ONLY
-                    && !model.mutationToken().equals(mutationLease.token())) {
+            Set<String> marked = modelLease.takeChangedPaths();
+            if (depth == ComparisonDepth.FULL && !marked.isEmpty()
+                    || depth == ComparisonDepth.STRUCTURAL_ONLY
+                            && !retained.mutationToken().equals(mutationLease.token())
+                            && (marked.isEmpty() || !sameConfiguration(
+                                    retained.mutationToken(), mutationLease.token()))) {
                 rejectWarm(modelLease, telemetry,
                         ProjectModelFailClosedReason.STALE, 0, 0, cacheStart);
                 return Optional.empty();
+            }
+            ReusableModel model;
+            if (marked.isEmpty()) {
+                model = retained;
+            } else {
+                Optional<ReusableModel> patched = patchRetained(modelLease, retained,
+                        marked, mutationLease.token(), project, provider, projectRoot,
+                        settings, monitor, telemetry, cacheStart);
+                if (patched.isEmpty()) {
+                    return Optional.empty();
+                }
+                model = patched.orElseThrow();
             }
             if (depth == ComparisonDepth.FULL) {
                 Optional<PgDbParser.ValidatedProjectSnapshotLease> snapshot =
@@ -523,6 +587,171 @@ public final class ReusableProjectComparison implements AutoCloseable {
                 closeMutation(mutationLease);
                 modelLease.close();
             }
+        }
+    }
+
+    private static boolean sameConfiguration(PgDbParser.ProjectMutationToken retained,
+            PgDbParser.ProjectMutationToken current) {
+        return retained.parser() == current.parser()
+                && retained.configurationEpoch() == current.configurationEpoch();
+    }
+
+    /**
+     * Replaces the objects of the marked files in the retained model.
+     * <p>
+     * A marked path the loader enumerates now is parsed again. A marked path
+     * the retained model was loaded from and the loader no longer enumerates
+     * is removed. Other marked paths name no loader input and are dropped.
+     * Every remaining difference between the two file sets is a change nobody
+     * marked, so the model is rejected. The content of every input is checked
+     * again later on the warm path, which also catches a marked path whose
+     * spelling differs from the enumerated one.
+     *
+     * @return the replaced model, or empty when the model was rejected
+     * @throws InterruptedException when the comparison was cancelled. The
+     *                              model is unchanged then, and the marked
+     *                              paths are handed back to the cache
+     */
+    private Optional<ReusableModel> patchRetained(
+            ProjectComparisonModelCache<ReusableModel>.Lease modelLease,
+            ReusableModel retained,
+            Set<String> marked,
+            PgDbParser.ProjectMutationToken token,
+            IProject project,
+            IDatabaseProvider provider,
+            Path projectRoot,
+            ISettings settings,
+            IProgressMonitor monitor,
+            EclipseComparisonTelemetry telemetry,
+            long cacheStart)
+            throws InterruptedException {
+        long patchStart = startTimer(telemetry);
+        int files = 0;
+        int inspected = 0;
+        try {
+            ProjectComparisonInputSet current = inspectInputs(
+                    project, projectRoot, provider, settings, monitor);
+            inspected = current.files().size();
+            var currentPaths = new HashMap<Path, IndexPathRef>(inspected);
+            for (CurrentFile file : current.files()) {
+                currentPaths.put(Path.of(file.path().relativePath()), file.path());
+            }
+            List<ProjectFileStamp> previous = retained.inputs().files();
+            var previousPaths = new HashMap<Path, IndexPathRef>(previous.size());
+            for (ProjectFileStamp stamp : previous) {
+                previousPaths.put(Path.of(stamp.path().relativePath()), stamp.path());
+            }
+            var parse = new LinkedHashSet<IndexPathRef>();
+            var delete = new LinkedHashSet<IndexPathRef>();
+            for (String path : marked) {
+                Path key = Path.of(path);
+                IndexPathRef now = currentPaths.get(key);
+                IndexPathRef before = previousPaths.get(key);
+                if (now != null) {
+                    parse.add(now);
+                } else if (before != null) {
+                    delete.add(before);
+                }
+            }
+            files = parse.size() + delete.size();
+            if (!onlyMarkedPathsDiffer(currentPaths.values(), previousPaths.values(),
+                    parse, delete)) {
+                patchEvent(telemetry, ProjectModelPatchOutcome.REFUSED,
+                        "input_set", files, 0, 0, patchStart); //$NON-NLS-1$
+                rejectWarm(modelLease, telemetry,
+                        ProjectModelFailClosedReason.INPUT_CHANGED,
+                        inspected, 0, cacheStart);
+                return Optional.empty();
+            }
+            if (files == 0) {
+                ReusableModel same = new ReusableModel(retained.database(),
+                        retained.routineSnapshot(), retained.inputs(),
+                        retained.profile(), retained.depth(), token, null);
+                modelLease.replaceModel(same);
+                patchEvent(telemetry, ProjectModelPatchOutcome.APPLIED,
+                        "none", 0, 0, 0, patchStart); //$NON-NLS-1$
+                return Optional.of(same);
+            }
+
+            ISettings patchSettings = commonConfigured(
+                    projectFactory(provider, projectRoot), settings);
+            patchSettings.resetVersion();
+            PgProjectModelPatch result = patcher.patch(projectRoot, patchSettings,
+                    retained.database(), retained.routineSnapshot(),
+                    relativePaths(parse), relativePaths(delete),
+                    new UIMonitor(cancellationOnly(monitor)));
+            if (result instanceof PgProjectModelPatch.Refused refused) {
+                patchEvent(telemetry, ProjectModelPatchOutcome.REFUSED,
+                        refused.reason().wireName(), files, 0, 0, patchStart);
+                rejectWarm(modelLease, telemetry,
+                        ProjectModelFailClosedReason.PATCH_REFUSED,
+                        inspected, 0, cacheStart);
+                return Optional.empty();
+            }
+            var applied = (PgProjectModelPatch.Applied) result;
+            Optional<List<ProjectFileStamp>> stamps = ProjectIndexFiles.patchedStamps(
+                    previous, current.files(), parse, applied.fingerprints(),
+                    current.resolver());
+            if (stamps.isEmpty()) {
+                patchEvent(telemetry, ProjectModelPatchOutcome.FAILED,
+                        "stamps", files, applied.statementsRemoved(), //$NON-NLS-1$
+                        applied.statementsAdded(), patchStart);
+                rejectWarm(modelLease, telemetry,
+                        ProjectModelFailClosedReason.PATCH_FAILED,
+                        inspected, 0, cacheStart);
+                return Optional.empty();
+            }
+            ReusableModel patched = new ReusableModel(retained.database(),
+                    applied.routines(),
+                    ProjectComparisonInputSnapshot.of(stamps.orElseThrow()),
+                    retained.profile(), retained.depth(), token, null);
+            modelLease.replaceModel(patched);
+            patchEvent(telemetry, ProjectModelPatchOutcome.APPLIED, "none", //$NON-NLS-1$
+                    files, applied.statementsRemoved(), applied.statementsAdded(),
+                    patchStart);
+            return Optional.of(patched);
+        } catch (InterruptedException ex) {
+            modelLease.restoreChangedPaths(marked);
+            throw ex;
+        } catch (IOException | RuntimeException ex) {
+            Log.log(Log.LOG_DEBUG, "Retained project model replacement failed", ex); //$NON-NLS-1$
+            patchEvent(telemetry, ProjectModelPatchOutcome.FAILED,
+                    "exception", files, 0, 0, patchStart); //$NON-NLS-1$
+            rejectWarm(modelLease, telemetry,
+                    ProjectModelFailClosedReason.PATCH_FAILED,
+                    inspected, 0, cacheStart);
+            return Optional.empty();
+        } catch (Error ex) {
+            // An Error may stop the replacement between removing the old
+            // objects and adding the new ones. Retire the model and record
+            // nothing more, since the Error may be an OutOfMemoryError.
+            cache.invalidate(modelLease);
+            throw ex;
+        }
+    }
+
+    private static boolean onlyMarkedPathsDiffer(Collection<IndexPathRef> current,
+            Collection<IndexPathRef> previous, Set<IndexPathRef> parse,
+            Set<IndexPathRef> delete) {
+        var before = new HashSet<>(previous);
+        for (IndexPathRef path : current) {
+            if (!before.remove(path) && !parse.contains(path)) {
+                return false;
+            }
+        }
+        return delete.containsAll(before);
+    }
+
+    private static List<Path> relativePaths(Set<IndexPathRef> paths) {
+        return paths.stream().map(path -> Path.of(path.relativePath())).toList();
+    }
+
+    private static void patchEvent(EclipseComparisonTelemetry telemetry,
+            ProjectModelPatchOutcome outcome, String reason, int files,
+            int statementsRemoved, int statementsAdded, long start) {
+        if (telemetry != null) {
+            telemetry.projectModelPatchFinished(outcome, reason, files,
+                    statementsRemoved, statementsAdded, start);
         }
     }
 

@@ -20,7 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
@@ -280,6 +282,109 @@ class ProjectComparisonModelCacheTest {
             }
         }
         assertEquals(3, closed.get());
+    }
+
+    @Test
+    void markedPathsAccumulateWhileTheModelIsDisplayed() {
+        try (var cache = new ProjectComparisonModelCache<TestModel>()) {
+            var displayed = cache.prepare("profile",
+                    new TestModel("model", new AtomicInteger())).publish().orElseThrow();
+
+            cache.markChanged(List.of("b.sql", "a.sql"), 64);
+            cache.markChanged(List.of("a.sql"), 64);
+            displayed.close();
+
+            try (var lease = cache.acquire("profile").orElseThrow()) {
+                assertEquals(List.of("a.sql", "b.sql"), List.copyOf(lease.takeChangedPaths()));
+            }
+        }
+    }
+
+    @Test
+    void takeChangedPathsDrains() {
+        try (var cache = new ProjectComparisonModelCache<TestModel>()) {
+            cache.prepare("profile", new TestModel("model", new AtomicInteger()))
+                    .publish().orElseThrow().close();
+            cache.markChanged(List.of("a.sql"), 64);
+
+            try (var lease = cache.acquire("profile").orElseThrow()) {
+                assertEquals(Set.of("a.sql"), lease.takeChangedPaths());
+                assertEquals(Set.of(), lease.takeChangedPaths());
+            }
+            try (var lease = cache.acquire("profile").orElseThrow()) {
+                assertEquals(Set.of(), lease.takeChangedPaths());
+            }
+        }
+    }
+
+    @Test
+    void markingMoreThanTheLimitRetiresTheModel() {
+        var closed = new AtomicInteger();
+        try (var cache = new ProjectComparisonModelCache<TestModel>()) {
+            cache.prepare("profile", new TestModel("model", closed))
+                    .publish().orElseThrow().close();
+
+            cache.markChanged(List.of("a.sql", "b.sql"), 2);
+            assertEquals(1, cache.retainedEntries());
+            cache.markChanged(List.of("c.sql"), 2);
+
+            assertEquals(0, cache.retainedEntries());
+            assertEquals(1, closed.get());
+            assertTrue(cache.acquire("profile").isEmpty());
+        }
+    }
+
+    @Test
+    void markingWithoutARetainedModelDoesNothing() {
+        try (var cache = new ProjectComparisonModelCache<TestModel>()) {
+            cache.markChanged(List.of("a.sql"), 64);
+
+            cache.prepare("profile", new TestModel("model", new AtomicInteger()))
+                    .publish().orElseThrow().close();
+            try (var lease = cache.acquire("profile").orElseThrow()) {
+                assertEquals(Set.of(), lease.takeChangedPaths());
+            }
+        }
+    }
+
+    @Test
+    void restoredPathsAreSeenByTheNextLease() {
+        try (var cache = new ProjectComparisonModelCache<TestModel>()) {
+            cache.prepare("profile", new TestModel("model", new AtomicInteger()))
+                    .publish().orElseThrow().close();
+            cache.markChanged(List.of("a.sql"), 64);
+
+            try (var lease = cache.acquire("profile").orElseThrow()) {
+                Set<String> taken = lease.takeChangedPaths();
+                cache.markChanged(List.of("b.sql"), 64);
+                lease.restoreChangedPaths(taken);
+            }
+            try (var lease = cache.acquire("profile").orElseThrow()) {
+                assertEquals(Set.of("a.sql", "b.sql"), lease.takeChangedPaths());
+            }
+        }
+    }
+
+    @Test
+    void replacedModelIsServedToTheNextLeaseAndNotClosed() {
+        var firstClosed = new AtomicInteger();
+        var secondClosed = new AtomicInteger();
+        try (var cache = new ProjectComparisonModelCache<TestModel>()) {
+            cache.prepare("profile", new TestModel("first", firstClosed))
+                    .publish().orElseThrow().close();
+            var second = new TestModel("second", secondClosed);
+
+            try (var lease = cache.acquire("profile").orElseThrow()) {
+                lease.replaceModel(second);
+                assertSame(second, lease.model());
+            }
+            try (var lease = cache.acquire("profile").orElseThrow()) {
+                assertSame(second, lease.model());
+            }
+            assertEquals(0, firstClosed.get());
+        }
+        assertEquals(0, firstClosed.get());
+        assertEquals(1, secondClosed.get());
     }
 
     private record TestModel(String name, AtomicInteger closed)

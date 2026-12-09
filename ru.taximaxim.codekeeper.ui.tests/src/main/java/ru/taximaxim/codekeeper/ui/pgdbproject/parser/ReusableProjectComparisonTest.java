@@ -18,18 +18,22 @@ package ru.taximaxim.codekeeper.ui.pgdbproject.parser;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -44,7 +48,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -74,6 +80,9 @@ import org.pgcodekeeper.core.database.base.loader.AbstractProjectLoader;
 import org.pgcodekeeper.core.database.base.loader.LoaderFactories;
 import org.pgcodekeeper.core.database.pg.PgDatabaseProvider;
 import org.pgcodekeeper.core.database.pg.jdbc.PgSupportedVersion;
+import org.pgcodekeeper.core.database.pg.loader.PgProjectModelPatcher;
+import org.pgcodekeeper.core.database.pg.schema.PgDatabase;
+import org.pgcodekeeper.core.database.pg.schema.PgSchema;
 import org.pgcodekeeper.core.library.Library;
 import org.pgcodekeeper.core.library.LibraryXmlStore;
 import org.pgcodekeeper.core.settings.CoreSettings;
@@ -84,9 +93,11 @@ import ru.taximaxim.codekeeper.ui.projectindex.IndexPathOrigin;
 import ru.taximaxim.codekeeper.ui.projectindex.IndexPathRef;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexWarmValidator.CurrentFile;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry;
+import ru.taximaxim.codekeeper.ui.settings.UISettings;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectInputChangeStage;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectModelCacheStatus;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectModelFailClosedReason;
+import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.ProjectModelPatchOutcome;
 import ru.taximaxim.codekeeper.ui.settings.EclipseComparisonTelemetry.UiStage;
 import ru.taximaxim.codekeeper.ui.utils.GetChangesProgressSink;
 import ru.taximaxim.codekeeper.ui.utils.UIMonitor;
@@ -1479,6 +1490,398 @@ class ReusableProjectComparisonTest {
         }
     }
 
+    private static final String ITEM = "SCHEMA/app/TABLE/item.sql"; //$NON-NLS-1$
+
+    @Test
+    void markedChangeIsPatchedIntoTheRetainedModel(@TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-change"),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            var first = compare(fixture);
+            IDatabase original = first.result().oldLoader().getDatabase();
+            display(first);
+            edit(fixture, ITEM, "CREATE TABLE app.item (id bigint, changed text);\n");
+            fixture.reusable.markChanged(Set.of(ITEM));
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+
+            var changed = compare(fixture, telemetry);
+
+            assertTrue(changed.reused(), "a marked edit must not reparse the project");
+            assertSame(original, changed.result().oldLoader().getDatabase());
+            assertNotNull(schemaApp(changed).getTable("item").getColumn("changed"));
+            assertEquals(coldTree(fixture), structuralTree(changed.result().oldLoader().getDatabase()));
+            verify(telemetry).projectModelPatchFinished(eq(ProjectModelPatchOutcome.APPLIED),
+                    eq("none"), eq(1), eq(1), eq(1), anyLong());
+            verify(telemetry).projectModelCacheFinished(eq(ProjectModelCacheStatus.HIT),
+                    eq(ProjectModelFailClosedReason.NONE), anyLong(), anyLong(), anyLong());
+            display(changed);
+
+            var quiet = mock(EclipseComparisonTelemetry.class);
+            var repeated = compare(fixture, quiet);
+            assertTrue(repeated.reused());
+            assertSame(original, repeated.result().oldLoader().getDatabase());
+            verify(quiet, never()).projectModelPatchFinished(any(), any(),
+                    anyInt(), anyInt(), anyInt(), anyLong());
+            repeated.close();
+        }
+    }
+
+    /**
+     * An Error thrown while marked files are replaced may leave the retained
+     * model half changed. The files whose objects are already gone still
+     * match their fingerprints, so only retiring the model keeps a later
+     * comparison from serving it without those objects.
+     */
+    @Test
+    void anErrorInsideThePatchRetiresTheRetainedModel(@TempDir Path root) throws Exception {
+        var failures = new AtomicInteger(1);
+        ReusableProjectComparison.ModelPatcher patcher =
+                (projectRoot, settings, model, routines, parse, delete, monitor) -> {
+                    if (failures.getAndDecrement() > 0) {
+                        PgSchema app = model.getSchema("app");
+                        app.removeChild(app.getTable("item"));
+                        throw new StackOverflowError("injected inside the patch");
+                    }
+                    return new PgProjectModelPatcher(projectRoot, settings)
+                            .patch(model, routines, parse, delete, monitor);
+                };
+        try (var fixture = new ReusableFixture(root.resolve("patch-error"),
+                ComparisonDepth.STRUCTURAL_ONLY, new ReusableProjectComparison(patcher))) {
+            display(compare(fixture));
+            fixture.reusable.markChanged(Set.of(ITEM));
+            assertThrows(StackOverflowError.class, () -> compare(fixture));
+
+            edit(fixture, "SCHEMA/app/TABLE/extra.sql", "CREATE TABLE app.extra (id int);\n");
+            fixture.reusable.markChanged(Set.of("SCHEMA/app/TABLE/extra.sql"));
+            var next = compare(fixture);
+
+            assertFalse(next.reused(),
+                    "a model an Error left half changed must not be served again");
+            assertNotNull(schemaApp(next).getTable("item"));
+            next.close();
+        }
+    }
+
+    @Test
+    void markedAddAndDeleteArePatched(@TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-add-delete"),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            display(compare(fixture));
+            Files.delete(fixture.projectRoot.resolve(ITEM));
+            edit(fixture, "SCHEMA/app/TABLE/extra.sql", "CREATE TABLE app.extra (id int);\n");
+            fixture.reusable.markChanged(Set.of(ITEM, "SCHEMA/app/TABLE/extra.sql"));
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+
+            var changed = compare(fixture, telemetry);
+
+            assertTrue(changed.reused());
+            assertNull(schemaApp(changed).getTable("item"));
+            assertNotNull(schemaApp(changed).getTable("extra"));
+            assertEquals(coldTree(fixture), structuralTree(changed.result().oldLoader().getDatabase()));
+            verify(telemetry).projectModelPatchFinished(eq(ProjectModelPatchOutcome.APPLIED),
+                    eq("none"), eq(2), eq(1), eq(1), anyLong());
+            changed.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"edit", "add"})
+    void anUnmarkedChangeNextToAMarkedOneFallsBackToCold(String unmarked,
+            @TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-unmarked-" + unmarked),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            edit(fixture, "SCHEMA/app/TABLE/other.sql", "CREATE TABLE app.other (id int);\n");
+            display(compare(fixture));
+            edit(fixture, ITEM, "CREATE TABLE app.item (id bigint, changed text);\n");
+            if ("edit".equals(unmarked)) {
+                edit(fixture, "SCHEMA/app/TABLE/other.sql",
+                        "CREATE TABLE app.other (id int, unmarked text);\n");
+            } else {
+                edit(fixture, "SCHEMA/app/TABLE/extra.sql", "CREATE TABLE app.extra (id int);\n");
+            }
+            fixture.reusable.markChanged(Set.of(ITEM));
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+
+            var changed = compare(fixture, telemetry);
+
+            assertFalse(changed.reused());
+            assertNotNull(schemaApp(changed).getTable("item").getColumn("changed"));
+            if ("edit".equals(unmarked)) {
+                assertNotNull(schemaApp(changed).getTable("other").getColumn("unmarked"));
+                verify(telemetry).projectModelPatchFinished(eq(ProjectModelPatchOutcome.APPLIED),
+                        eq("none"), eq(1), eq(1), eq(1), anyLong());
+            } else {
+                assertNotNull(schemaApp(changed).getTable("extra"));
+                verify(telemetry).projectModelPatchFinished(eq(ProjectModelPatchOutcome.REFUSED),
+                        eq("input_set"), eq(1), eq(0), eq(0), anyLong());
+            }
+            verify(telemetry).projectModelCacheFinished(eq(ProjectModelCacheStatus.REJECTED),
+                    eq(ProjectModelFailClosedReason.INPUT_CHANGED), anyLong(), anyLong(), anyLong());
+            changed.close();
+        }
+    }
+
+    @Test
+    void aRefusedPatchFallsBackToCold(@TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-refused"),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            display(compare(fixture));
+            edit(fixture, "SCHEMA/app/app.sql",
+                    "CREATE SCHEMA app;\nCOMMENT ON SCHEMA app IS 'changed';\n");
+            fixture.reusable.markChanged(Set.of("SCHEMA/app/app.sql"));
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+
+            var changed = compare(fixture, telemetry);
+
+            assertFalse(changed.reused());
+            assertTrue(schemaApp(changed).getComment().contains("changed"));
+            verify(telemetry).projectModelPatchFinished(eq(ProjectModelPatchOutcome.REFUSED),
+                    eq("schema_file"), eq(1), eq(0), eq(0), anyLong());
+            verify(telemetry).projectModelCacheFinished(eq(ProjectModelCacheStatus.REJECTED),
+                    eq(ProjectModelFailClosedReason.PATCH_REFUSED), anyLong(), anyLong(), anyLong());
+            changed.close();
+        }
+    }
+
+    @Test
+    void aConfigurationChangeWithMarkedPathsIsCold(@TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-configuration"),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            display(compare(fixture));
+            edit(fixture, ITEM, "CREATE TABLE app.item (id bigint, changed text);\n");
+            fixture.reusable.markChanged(Set.of(ITEM));
+            PgDbParser.getParserForStructuralComparison(fixture.project)
+                    .invalidateLiveProjectIndexConfiguration();
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+
+            var changed = compare(fixture, telemetry);
+
+            assertFalse(changed.reused());
+            assertNotNull(schemaApp(changed).getTable("item").getColumn("changed"));
+            verify(telemetry).projectModelCacheFinished(eq(ProjectModelCacheStatus.REJECTED),
+                    eq(ProjectModelFailClosedReason.STALE), anyLong(), anyLong(), anyLong());
+            verify(telemetry, never()).projectModelPatchFinished(any(), any(),
+                    anyInt(), anyInt(), anyInt(), anyLong());
+            changed.close();
+        }
+    }
+
+    @Test
+    void aFullModelWithMarkedPathsIsCold(@TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-full"))) {
+            display(compare(fixture));
+            fixture.reusable.markChanged(Set.of(ITEM));
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+
+            var next = compare(fixture, telemetry);
+
+            assertFalse(next.reused(), "only a structural model takes replacements");
+            verify(telemetry).projectModelCacheFinished(eq(ProjectModelCacheStatus.REJECTED),
+                    eq(ProjectModelFailClosedReason.STALE), anyLong(), anyLong(), anyLong());
+            verify(telemetry, never()).projectModelPatchFinished(any(), any(),
+                    anyInt(), anyInt(), anyInt(), anyLong());
+            next.close();
+        }
+    }
+
+    @Test
+    void caseMismatchedMarkedPathNeverServesAStaleModel(@TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-case"),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            display(compare(fixture));
+            edit(fixture, ITEM, "CREATE TABLE app.item (id bigint, changed text);\n");
+            fixture.reusable.markChanged(Set.of("schema/app/table/item.sql"));
+
+            var changed = compare(fixture);
+
+            assertNotNull(schemaApp(changed).getTable("item").getColumn("changed"),
+                    "a marked path in another case must never hide the edit");
+            assertEquals(coldTree(fixture), structuralTree(changed.result().oldLoader().getDatabase()));
+            changed.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"inspection", "new_load"})
+    void cancelledRunAfterTheDrainKeepsTheNextComparisonCorrect(String stage,
+            @TempDir Path root) throws Exception {
+        Thread.interrupted();
+        try (var fixture = new ReusableFixture(root.resolve("patch-cancel-" + stage),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            display(compare(fixture));
+            edit(fixture, ITEM, "CREATE TABLE app.item (id bigint, changed text);\n");
+            fixture.reusable.markChanged(Set.of(ITEM));
+            boolean inspection = "inspection".equals(stage);
+            IDatabaseProvider provider = inspection
+                    ? cancelOnFirstEnumeration(fixture.provider, fixture.monitor)
+                    : fixture.provider;
+
+            assertThrows(InterruptedException.class, () -> fixture.tryLoad(provider,
+                    trackingRemoteFactory(fixture.provider, PgSupportedVersion.VERSION_16,
+                            new AtomicInteger(), new ArrayList<>(), !inspection),
+                    editorSettings(fixture.project, fixture.monitor, null)));
+            fixture.monitor.setCanceled(false);
+
+            var next = compare(fixture);
+            assertTrue(next.reused(), "the drained paths must still reach the model");
+            assertNotNull(schemaApp(next).getTable("item").getColumn("changed"));
+            assertEquals(coldTree(fixture), structuralTree(next.result().oldLoader().getDatabase()));
+            next.close();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void markedFileOutsideTheInputsIsIgnored(@TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-ignored"),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            Files.writeString(fixture.projectRoot.resolve(AbstractProjectLoader.IGNORE_SCHEMA_FILE),
+                    "SHOW ALL\nHIDE NONE stage\n");
+            edit(fixture, "SCHEMA/stage/stage.sql", "CREATE SCHEMA stage;\n");
+            edit(fixture, "SCHEMA/stage/TABLE/t.sql", "CREATE TABLE stage.t (id int);\n");
+            display(compare(fixture));
+            edit(fixture, "SCHEMA/stage/TABLE/t.sql", "CREATE TABLE stage.t (id int, changed text);\n");
+            fixture.reusable.markChanged(Set.of("SCHEMA/stage/TABLE/t.sql"));
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+
+            var next = compare(fixture, telemetry);
+
+            assertTrue(next.reused(), "a file the loader never reads must not retire the model");
+            verify(telemetry).projectModelPatchFinished(eq(ProjectModelPatchOutcome.APPLIED),
+                    eq("none"), eq(0), eq(0), eq(0), anyLong());
+            next.close();
+        }
+    }
+
+    @Test
+    void aChangeDuringThePatchedComparisonIsRejected(@TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("patch-race"),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            display(compare(fixture));
+            edit(fixture, ITEM, "CREATE TABLE app.item (id bigint, changed text);\n");
+            fixture.reusable.markChanged(Set.of(ITEM));
+            Path table = fixture.projectRoot.resolve(ITEM);
+            var inspected = new AtomicInteger();
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+            IDatabaseProvider provider = mock(IDatabaseProvider.class);
+            when(provider.getProjectLoader(any(Path.class), any(ISettings.class),
+                    anyCollection(), anyCollection(), anyCollection(), any(Path.class)))
+                    .thenAnswer(invocation -> {
+                        IProjectLoader real = fixture.provider.getProjectLoader(
+                                invocation.getArgument(0), invocation.getArgument(1),
+                                invocation.getArgument(2), invocation.getArgument(3),
+                                invocation.getArgument(4), invocation.getArgument(5));
+                        IProjectLoader loader = mock(IProjectLoader.class, delegatesTo(real));
+                        doAnswer(ignored -> {
+                            if (inspected.incrementAndGet() == 3) {
+                                Files.writeString(table,
+                                        "CREATE TABLE app.item (id bigint, changed text, later int);\n");
+                            }
+                            return real.listInputFiles();
+                        }).when(loader).listInputFiles();
+                        return loader;
+                    });
+
+            ProjectInputsChangedException failure = assertThrows(
+                    ProjectInputsChangedException.class,
+                    () -> fixture.tryLoad(provider,
+                            trackingRemoteFactory(fixture.provider, PgSupportedVersion.VERSION_16,
+                                    new AtomicInteger(), new ArrayList<>(), false),
+                            editorSettings(fixture.project, fixture.monitor, telemetry)));
+
+            assertEquals(ProjectInputChangeStage.FILE_SET, failure.stage());
+            assertEquals(3, inspected.get(),
+                    "the patch, the content check and the final file-set check each enumerate once");
+            verify(telemetry).projectModelPatchFinished(eq(ProjectModelPatchOutcome.APPLIED),
+                    eq("none"), eq(1), eq(1), eq(1), anyLong());
+            fixture.project.refreshLocal(IResource.DEPTH_INFINITE, fixture.monitor);
+            var next = compare(fixture);
+            assertFalse(next.reused(), "a rejected patched model must not be kept");
+            assertNotNull(schemaApp(next).getTable("item").getColumn("later"));
+            next.close();
+        }
+    }
+
+    private static ReusableProjectComparison.PreparedComparison compare(
+            ReusableFixture fixture) throws Exception {
+        return compare(fixture, null);
+    }
+
+    private static ReusableProjectComparison.PreparedComparison compare(
+            ReusableFixture fixture, EclipseComparisonTelemetry telemetry) throws Exception {
+        return fixture.tryLoad(fixture.provider, trackingRemoteFactory(fixture.provider,
+                PgSupportedVersion.VERSION_16, new AtomicInteger(), new ArrayList<>(), false),
+                editorSettings(fixture.project, fixture.monitor, telemetry)).orElseThrow();
+    }
+
+    /**
+     * Comparison settings the PostgreSQL project editor builds. Unlike plain
+     * core settings they never collect object references, which is what lets
+     * the retained model take replacements.
+     */
+    private static ISettings editorSettings(IProject project, NullProgressMonitor monitor,
+            EclipseComparisonTelemetry telemetry) {
+        UISettings settings = UISettings.forGetChanges(project, Map.of(), DatabaseType.PG);
+        settings.setMonitor(new UIMonitor(monitor));
+        if (telemetry != null) {
+            settings.setComparisonTelemetry(telemetry);
+        }
+        return settings;
+    }
+
+    private static void display(ReusableProjectComparison.PreparedComparison prepared) {
+        var publication = prepared.publish();
+        assertTrue(publication.accepted());
+        publication.displayLease().orElseThrow().close();
+    }
+
+    private static void edit(ReusableFixture fixture, String relativePath, String sql)
+            throws Exception {
+        Path file = fixture.projectRoot.resolve(relativePath);
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, sql);
+        fixture.project.refreshLocal(IResource.DEPTH_INFINITE, fixture.monitor);
+    }
+
+    private static PgSchema schemaApp(ReusableProjectComparison.PreparedComparison prepared) {
+        return ((PgDatabase) prepared.result().oldLoader().getDatabase()).getSchema("app");
+    }
+
+    private static List<String> coldTree(ReusableFixture fixture) throws Exception {
+        var fresh = UIComparisonLoader.loadModels(
+                new org.pgcodekeeper.core.database.api.loader.ComparisonLoaderFactories(
+                        LoaderFactories.project(fixture.projectRoot,
+                                settings -> fixture.provider.getProjectLoader(
+                                        fixture.projectRoot, settings)),
+                        remoteFactory(fixture.provider, fixture.projectRoot.resolve("SCHEMA/app/app.sql"),
+                                new AtomicInteger())),
+                editorSettings(fixture.project, fixture.monitor, null), ComparisonDepth.STRUCTURAL_ONLY);
+        return structuralTree(fresh.oldDatabase());
+    }
+
+    private static IDatabaseProvider cancelOnFirstEnumeration(
+            PgDatabaseProvider delegate, NullProgressMonitor monitor) throws Exception {
+        var enumerations = new AtomicInteger();
+        IDatabaseProvider provider = mock(IDatabaseProvider.class);
+        when(provider.getProjectLoader(any(Path.class), any(ISettings.class),
+                anyCollection(), anyCollection(), anyCollection(), any(Path.class)))
+                .thenAnswer(invocation -> {
+                    IProjectLoader real = delegate.getProjectLoader(
+                            invocation.getArgument(0), invocation.getArgument(1),
+                            invocation.getArgument(2), invocation.getArgument(3),
+                            invocation.getArgument(4), invocation.getArgument(5));
+                    IProjectLoader loader = mock(IProjectLoader.class, delegatesTo(real));
+                    doAnswer(ignored -> {
+                        if (enumerations.incrementAndGet() == 1) {
+                            monitor.setCanceled(true);
+                        }
+                        return real.listInputFiles();
+                    }).when(loader).listInputFiles();
+                    return loader;
+                });
+        return provider;
+    }
+
     private static ReusableProjectComparison.PreparedComparison loadStructural(
             ReusableProjectComparison reusable, IProject project,
             PgDatabaseProvider provider, Path remote, NullProgressMonitor monitor) throws Exception {
@@ -1772,8 +2175,7 @@ class ReusableProjectComparisonTest {
                 new PgDatabaseProvider();
         private final Path projectRoot;
         private final ComparisonDepth depth;
-        private final ReusableProjectComparison reusable =
-                new ReusableProjectComparison();
+        private final ReusableProjectComparison reusable;
 
         private ReusableFixture(Path location)
                 throws Exception {
@@ -1782,7 +2184,13 @@ class ReusableProjectComparisonTest {
 
         private ReusableFixture(Path location, ComparisonDepth depth)
                 throws Exception {
+            this(location, depth, new ReusableProjectComparison());
+        }
+
+        private ReusableFixture(Path location, ComparisonDepth depth,
+                ReusableProjectComparison reusable) throws Exception {
             this.depth = depth;
+            this.reusable = reusable;
             project = createProject(location, monitor);
             writeProject(project);
             projectRoot = project.getLocation()
@@ -1823,7 +2231,7 @@ class ReusableProjectComparisonTest {
         private Optional<ReusableProjectComparison.PreparedComparison>
                 tryLoad(IDatabaseProvider projectProvider,
                         ILoaderFactory remote,
-                        CoreSettings comparisonSettings)
+                        ISettings comparisonSettings)
                 throws IOException, InterruptedException {
             return reusable.load(
                     project, DatabaseType.PG,
