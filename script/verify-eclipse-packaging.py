@@ -71,6 +71,8 @@ CORE_COMMIT = CORE_PIN.get(CORE_COMMIT_KEY, "")
 TYCHO_RETRY_MARKER = "points to a non existing file"
 MAVEN_REPOSITORY_ARGUMENT = '-Dmaven.repo.local="${PGCK_MAVEN_REPO}"'
 AUTO_REFRESH_SETTING = "org.eclipse.core.resources/refresh.enabled=true"
+DELTA_BASE_CACHE_SETTING = (
+    "org.eclipse.egit.core/core_deltaBaseCacheLimit=67108864")
 STANDALONE_INITIAL_HEAP = "-Xms256m"
 STANDALONE_MAX_HEAP = "-Xmx4096m"
 # Tuning that has to reach both deployments lives in PreferenceInitializer, and
@@ -332,6 +334,10 @@ def verify_standalone_bundles(archive, ui, mainapp, context):
             customization,
             "org.eclipse.core.resources/refresh.enabled", "true",
             f"{context}: standalone customization")
+        exact_property(
+            customization,
+            "org.eclipse.egit.core/core_deltaBaseCacheLimit", "67108864",
+            f"{context}: standalone customization")
         verify_shared_tuning_is_not_product_only(
             customization, f"{context}: standalone customization")
         verify_standalone_lifecycle(
@@ -539,7 +545,8 @@ def verify_sources(*, standalone_plugin_xml=None):
     exact_line(read(PRODUCT), "-Declipse.log.level=WARNING",
                PRODUCT.relative_to(ROOT))
     verify_standalone_heap(read(PRODUCT), PRODUCT.relative_to(ROOT))
-    tokens(MAIN / "plugin_customization.ini", (AUTO_REFRESH_SETTING,))
+    tokens(MAIN / "plugin_customization.ini",
+           (AUTO_REFRESH_SETTING, DELTA_BASE_CACHE_SETTING))
     tokens(MAIN / "plugin.xml", (
         '<property name="preferenceCustomization" '
         'value="plugin_customization.ini"/>',
@@ -553,6 +560,9 @@ def verify_sources(*, standalone_plugin_xml=None):
     ))
     exact_property(read(MAIN / "plugin_customization.ini"),
                    "org.eclipse.core.resources/refresh.enabled", "true",
+                   (MAIN / "plugin_customization.ini").relative_to(ROOT))
+    exact_property(read(MAIN / "plugin_customization.ini"),
+                   "org.eclipse.egit.core/core_deltaBaseCacheLimit", "67108864",
                    (MAIN / "plugin_customization.ini").relative_to(ROOT))
     verify_shared_tuning_is_not_product_only(
         read(MAIN / "plugin_customization.ini"),
@@ -843,6 +853,9 @@ def verify_product(path, spec):
             verify_standalone_heap(
                 ini_content, f"{path.name}: standalone launcher")
             for arg in ("-Declipse.log.level=WARNING", "-XX:+UseG1GC",
+                        "-XX:+UseStringDeduplication",
+                        "-XX:G1PeriodicGCInterval=60000",
+                        "-XX:MaxHeapFreeRatio=50",
                         "-XX:+HeapDumpOnOutOfMemoryError"):
                 check(lines.count(arg) == 1, f"{path.name}: expected exactly one {arg}")
             check(lines.count("-XstartOnFirstThread") == int(mac),

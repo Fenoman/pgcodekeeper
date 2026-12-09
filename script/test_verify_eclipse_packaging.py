@@ -69,6 +69,52 @@ class ExactLineTest(unittest.TestCase):
                 line.strip() == "org.eclipse.core.resources/refresh.enabled=true"
                 for line in customization.splitlines()))
 
+    def test_standalone_product_raises_jgit_delta_base_cache(self):
+        # The Git author walk rebuilds the tree of a large directory from its
+        # delta chain for every commit that touches it. Measured on OmniX_DB,
+        # 64 MiB of delta bases cut a whole-history walk from 22.6 to 12.7
+        # CPU seconds and its allocations from 56 to 11 GiB.
+        customization = (
+            VERIFY.MAIN / "plugin_customization.ini"
+        ).read_text(encoding="utf-8")
+
+        self.assertEqual(
+            1,
+            sum(
+                line.strip()
+                == "org.eclipse.egit.core/core_deltaBaseCacheLimit=67108864"
+                for line in customization.splitlines()))
+        VERIFY.exact_property(
+            customization, "org.eclipse.egit.core/core_deltaBaseCacheLimit",
+            "67108864", "customization")
+        self.assertEqual([], VERIFY.errors)
+
+    def test_standalone_product_deduplicates_strings(self):
+        # A comparison holds the project and the database model at once, and
+        # most of their strings are equal texts. Measured on OmniX_DB with
+        # Get Changes, the flag keeps 89 MiB less live heap.
+        product = VERIFY.PRODUCT.read_text(encoding="utf-8")
+
+        self.assertEqual(
+            1,
+            sum(line.strip() == "-XX:+UseStringDeduplication"
+                for line in product.splitlines()))
+
+    def test_standalone_product_returns_idle_heap(self):
+        # G1 gives committed heap back only at the end of a marking cycle or
+        # after a full collection, and only above MaxHeapFreeRatio free. An
+        # idle application runs no collection, and with the default 70 the
+        # heap of a large project never comes back: measured on OmniX_DB, a
+        # periodic collection every minute and 50 bring the idle process
+        # from 4.6 GiB to 3.0 GiB in 15 minutes, with Get Changes costing
+        # the same CPU as with the defaults.
+        product = VERIFY.PRODUCT.read_text(encoding="utf-8")
+        lines = [line.strip() for line in product.splitlines()]
+
+        for arg in ("-XX:G1PeriodicGCInterval=60000",
+                    "-XX:MaxHeapFreeRatio=50"):
+            self.assertEqual(1, lines.count(arg), arg)
+
     def test_standalone_customization_is_wired_into_the_bundle(self):
         plugin_xml = (
             VERIFY.MAIN / "plugin.xml"
@@ -1114,7 +1160,9 @@ class StandaloneWorkbenchPackagingTest(unittest.TestCase):
 
     @staticmethod
     def _mainapp_jar(plugin_xml):
-        customization = "org.eclipse.core.resources/refresh.enabled=true\n"
+        customization = (
+            "org.eclipse.core.resources/refresh.enabled=true\n"
+            "org.eclipse.egit.core/core_deltaBaseCacheLimit=67108864\n")
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w") as jar:
             jar.writestr("plugin_customization.ini", customization)

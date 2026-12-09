@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ### Changed
 
+- The standalone application starts with string deduplication (`-XX:+UseStringDeduplication`). Most strings of the project model and the database model are equal texts, and after repeated `Get changes` on a large project the live heap after a full collection was 1321 MiB instead of 1410 MiB. The process does not take less memory from the system: the heap grows to the same size, and the gain is headroom before an out-of-memory error.
+- The standalone application now gives memory back to the system while it is idle (`-XX:G1PeriodicGCInterval=60000 -XX:MaxHeapFreeRatio=50`). The heap of a large project used to stay at its 4 GB peak for as long as the application ran: an idle process runs no garbage collection, and the collector returns memory only when more than 70% of the heap is free. Measured on a project of 24 thousand files, the idle process now goes from 4.6 GiB to 3.0 GiB in 15 minutes, and `Get changes` costs the same CPU as before.
+- The standalone application keeps more JGit delta bases while it reads Git history (`core_deltaBaseCacheLimit`, 64 MiB instead of 10 MiB). Git stores the tree of a large directory as a chain of deltas, and the search for the authors shown in the comparison table used to rebuild that tree for every commit that touched it. On a project of 26 thousand files and 19 thousand commits a search over the whole history now takes 12.7 instead of 22.6 CPU seconds and allocates 11 instead of 56 GiB. The memory is held only while Git objects are being read.
+
 ### Fixed
 
 ## [15.6.1-neo1] - 2026-12-08

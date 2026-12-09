@@ -10,6 +10,9 @@
       <vmArgs>-Dosgi.requiredJavaVersion=21
 -Declipse.log.level=WARNING
 -XX:+UseG1GC
+-XX:+UseStringDeduplication
+-XX:G1PeriodicGCInterval=60000
+-XX:MaxHeapFreeRatio=50
 -Xms256m
 -Xmx4096m
 -XX:+HeapDumpOnOutOfMemoryError
