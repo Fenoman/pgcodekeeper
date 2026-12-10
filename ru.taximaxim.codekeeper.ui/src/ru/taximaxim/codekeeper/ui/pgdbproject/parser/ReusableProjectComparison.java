@@ -26,6 +26,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -515,45 +518,50 @@ public final class ReusableProjectComparison implements AutoCloseable {
                 return Optional.empty();
             }
             // Hashing ran while the database was still loading, so the file set
-            // it saw is only a claim about that moment. Settle it here, where
-            // both sides have finished, exactly as a cold run does.
-            ProjectComparisonInputSet after = inspectInputs(
-                    project, projectRoot, provider, settings, monitor);
-            progress.completePhase(Phase.MODEL_VALIDATE);
-            if (!current.files().equals(after.files())) {
-                rejectWarm(modelLease, telemetry,
-                        ProjectModelFailClosedReason.INPUT_CHANGED,
-                        current.files().size(), validation.hashedFiles(), cacheStart);
-                throw inputsChanged(telemetry,
-                        ProjectInputChangeStage.FILE_SET,
-                        firstChangedPath(current.files(), after.files()));
-            }
+            // it saw is only a claim about that moment. A final enumeration,
+            // taken after both sides have finished, settles it exactly as a
+            // cold run does. It runs while the difference tree is built, and
+            // no result leaves this method before the two sets are compared.
+            UIComparisonLoader.Result result;
+            try (var finalFileSet = new FinalFileSetCheck(() -> inspectInputs(
+                    project, projectRoot, provider, settings, monitor))) {
+                progress.completePhase(Phase.MODEL_VALIDATE);
 
-            Optional<ProjectComparisonProfile> finalProfile =
-                    ProjectComparisonProfile.capture(
-                            databaseType, loaded.settings(),
-                            configurationDigest);
-            if (finalProfile.isEmpty()
-                    || !model.profile().equals(
-                            finalProfile.orElseThrow())) {
-                rejectWarm(modelLease, telemetry,
-                        ProjectModelFailClosedReason.VERSION_MISMATCH,
-                        current.files().size(),
-                        validation.hashedFiles(), cacheStart);
-                closeSnapshot(snapshotLease);
-                snapshotLease = null;
-                return Optional.empty();
-            }
-            if (snapshotLease != null && !snapshotLease.isCurrent()) {
-                rejectWarm(modelLease, telemetry,
-                        ProjectModelFailClosedReason.STALE,
-                        current.files().size(),
-                        validation.hashedFiles(), cacheStart);
-                return Optional.empty();
-            }
+                Optional<ProjectComparisonProfile> finalProfile =
+                        ProjectComparisonProfile.capture(
+                                databaseType, loaded.settings(),
+                                configurationDigest);
+                if (finalProfile.isEmpty()
+                        || !model.profile().equals(
+                                finalProfile.orElseThrow())) {
+                    rejectWarm(modelLease, telemetry,
+                            ProjectModelFailClosedReason.VERSION_MISMATCH,
+                            current.files().size(),
+                            validation.hashedFiles(), cacheStart);
+                    closeSnapshot(snapshotLease);
+                    snapshotLease = null;
+                    return Optional.empty();
+                }
+                if (snapshotLease != null && !snapshotLease.isCurrent()) {
+                    rejectWarm(modelLease, telemetry,
+                            ProjectModelFailClosedReason.STALE,
+                            current.files().size(),
+                            validation.hashedFiles(), cacheStart);
+                    return Optional.empty();
+                }
 
-            UIComparisonLoader.Result result = createResult(
-                    loaded, oldName, newName, telemetry, progress);
+                result = createResult(
+                        loaded, oldName, newName, telemetry, progress);
+                ProjectComparisonInputSet after = finalFileSet.join();
+                if (!current.files().equals(after.files())) {
+                    rejectWarm(modelLease, telemetry,
+                            ProjectModelFailClosedReason.INPUT_CHANGED,
+                            current.files().size(), validation.hashedFiles(), cacheStart);
+                    throw inputsChanged(telemetry,
+                            ProjectInputChangeStage.FILE_SET,
+                            firstChangedPath(current.files(), after.files()));
+                }
+            }
             if (!mutationLease.isCurrent()
                     || snapshotLease != null && !snapshotLease.isCurrent()) {
                 rejectWarm(modelLease, telemetry,
@@ -809,6 +817,74 @@ public final class ReusableProjectComparison implements AutoCloseable {
         @Override
         public void comparisonFailed() {
             // Holds nothing to release, the stored model belongs to the cache.
+        }
+    }
+
+    /**
+     * Final file-set enumeration of a warm run, taken on its own thread.
+     *
+     * <p>Why. The enumeration reads only the working tree and the difference
+     * tree reads only the loaded models, so the two run side by side instead
+     * of one after the other.</p>
+     *
+     * <p>How it ends. {@link #join()} returns the enumeration or rethrows its
+     * failure. {@link #close()} cancels an enumeration nobody waits for and
+     * waits for its thread, so no inspection outlives the run. A cancelled
+     * job stops the listing at the next directory. The pass that reads the
+     * attributes of the listed files checks neither the job nor the
+     * interrupt and runs to its end.</p>
+     */
+    private static final class FinalFileSetCheck implements AutoCloseable {
+
+        private static final String THREAD_NAME =
+                "pgCodeKeeper final file-set check"; //$NON-NLS-1$
+
+        private final FutureTask<ProjectComparisonInputSet> task;
+        private final Thread thread;
+
+        FinalFileSetCheck(Callable<ProjectComparisonInputSet> inspection) {
+            task = new FutureTask<>(inspection);
+            thread = new Thread(task, THREAD_NAME);
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        ProjectComparisonInputSet join() throws IOException, InterruptedException {
+            try {
+                return task.get();
+            } catch (ExecutionException ex) {
+                Throwable cause = ex.getCause();
+                if (cause instanceof IOException io) {
+                    throw io;
+                }
+                if (cause instanceof InterruptedException interrupted) {
+                    throw interrupted;
+                }
+                if (cause instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                if (cause instanceof Error error) {
+                    throw error;
+                }
+                throw new IllegalStateException(cause);
+            }
+        }
+
+        @Override
+        public void close() {
+            task.cancel(true);
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    thread.join();
+                    break;
+                } catch (InterruptedException ex) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

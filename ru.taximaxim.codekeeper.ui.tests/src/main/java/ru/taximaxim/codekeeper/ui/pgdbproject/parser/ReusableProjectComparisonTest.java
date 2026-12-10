@@ -34,6 +34,7 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -1407,6 +1408,80 @@ class ReusableProjectComparisonTest {
             assertEquals(2, inspected.get());
             assertEquals(Boolean.TRUE, firstInspectionAfterStructure.get(),
                     "project files are validated after the project structure is shared with NEW");
+            prepared.close();
+        }
+    }
+
+    /**
+     * The final file-set check of a warm run reads only the working tree and
+     * the difference tree reads only the loaded models, so the check runs
+     * while the tree is built instead of holding it back.
+     */
+    @Test
+    void warmFinalFileSetCheckRunsWhileTheDifferenceTreeIsBuilt(
+            @TempDir Path root) throws Exception {
+        try (var fixture = new ReusableFixture(root.resolve("warm-final-overlap"),
+                ComparisonDepth.STRUCTURAL_ONLY)) {
+            fixture.seed(PgSupportedVersion.VERSION_16);
+            var diffTreeStarted = new CountDownLatch(1);
+            var finalCheckStarted = new CountDownLatch(1);
+            var treeSawTheFinalCheck = new AtomicReference<Boolean>();
+            var treeThread = new AtomicReference<Thread>();
+            var finalCheckThread = new AtomicReference<Thread>();
+            var sink = spy(new GetChangesProgressSink());
+            doAnswer(invocation -> {
+                if (invocation.getArgument(0) == GetChangesProgressSink.Phase.DIFF_TREE) {
+                    treeThread.set(Thread.currentThread());
+                    diffTreeStarted.countDown();
+                }
+                return invocation.callRealMethod();
+            }).when(sink).enterPhase(any());
+            doAnswer(invocation -> {
+                if (invocation.getArgument(0) == GetChangesProgressSink.Phase.DIFF_TREE) {
+                    treeSawTheFinalCheck.set(
+                            finalCheckStarted.await(5, TimeUnit.SECONDS));
+                }
+                return invocation.callRealMethod();
+            }).when(sink).completePhase(any());
+            var telemetry = mock(EclipseComparisonTelemetry.class);
+            when(telemetry.progress()).thenReturn(sink);
+            var inspected = new AtomicInteger();
+            var finalCheckSawTheTree = new AtomicReference<Boolean>();
+            IDatabaseProvider provider = mock(IDatabaseProvider.class);
+            when(provider.getProjectLoader(any(Path.class), any(ISettings.class),
+                    anyCollection(), anyCollection(), anyCollection(), any(Path.class)))
+                    .thenAnswer(invocation -> {
+                        IProjectLoader real = fixture.provider.getProjectLoader(
+                                invocation.getArgument(0), invocation.getArgument(1),
+                                invocation.getArgument(2), invocation.getArgument(3),
+                                invocation.getArgument(4), invocation.getArgument(5));
+                        IProjectLoader loader = mock(IProjectLoader.class, delegatesTo(real));
+                        doAnswer(ignored -> {
+                            if (inspected.incrementAndGet() == 2) {
+                                finalCheckThread.set(Thread.currentThread());
+                                finalCheckStarted.countDown();
+                                finalCheckSawTheTree.set(
+                                        diffTreeStarted.await(5, TimeUnit.SECONDS));
+                            }
+                            return real.listInputFiles();
+                        }).when(loader).listInputFiles();
+                        return loader;
+                    });
+            var remote = trackingRemoteFactory(fixture.provider, PgSupportedVersion.VERSION_16,
+                    new AtomicInteger(), new ArrayList<>(), false);
+
+            var prepared = fixture.tryLoad(provider, remote,
+                    settings(fixture.monitor, telemetry)).orElseThrow();
+
+            assertTrue(prepared.reused());
+            assertEquals(2, inspected.get(),
+                    "one enumeration hashes on the OLD worker, one settles the file set");
+            assertEquals(Boolean.TRUE, finalCheckSawTheTree.get(),
+                    "the final file-set check must not wait for the tree to start");
+            assertEquals(Boolean.TRUE, treeSawTheFinalCheck.get(),
+                    "the difference tree must not finish before the final file-set check starts");
+            assertNotSame(treeThread.get(), finalCheckThread.get(),
+                    "the final file-set check must run beside the tree, not on its thread");
             prepared.close();
         }
     }
