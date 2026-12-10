@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ### Changed
 
+### Fixed
+
+## [15.6.1-neo2] - 2026-12-10
+
+### Changed
+
 - The standalone application starts with string deduplication (`-XX:+UseStringDeduplication`). Most strings of the project model and the database model are equal texts, and after repeated `Get changes` on a large project the live heap after a full collection was 1321 MiB instead of 1410 MiB. The process does not take less memory from the system: the heap grows to the same size, and the gain is headroom before an out-of-memory error.
 - The standalone application now gives memory back to the system while it is idle (`-XX:G1PeriodicGCInterval=60000 -XX:MaxHeapFreeRatio=50`). The heap of a large project used to stay at its 4 GB peak for as long as the application ran: an idle process runs no garbage collection, and the collector returns memory only when more than 70% of the heap is free. Measured on a project of 24 thousand files, the idle process now goes from 4.6 GiB to 3.0 GiB in 15 minutes, and `Get changes` costs the same CPU as before.
 - The standalone application keeps more JGit delta bases while it reads Git history (`core_deltaBaseCacheLimit`, 64 MiB instead of 10 MiB). Git stores the tree of a large directory as a chain of deltas, and the search for the authors shown in the comparison table used to rebuild that tree for every commit that touched it. On a project of 26 thousand files and 19 thousand commits a search over the whole history now takes 12.7 instead of 22.6 CPU seconds and allocates 11 instead of 56 GiB. The memory is held only while Git objects are being read.
@@ -19,8 +25,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - For a project that only receives changes from the database, `Get changes` after applying objects to the project, saving a SQL file or a `git pull` that changes up to 64 files parses only the changed files: their objects are replaced in the project model kept from the previous comparison. On a project of 24 thousand files the comparison after applying three functions takes 5.4 s and 11 CPU seconds instead of 10.7 s and 50 CPU seconds, after applying a table 4.0 s, and allocates 2.1-2.5 GiB. More changed files, a table with inheritance, a schema file and other changes the replacement cannot cover exactly load the project again, as before. Every project file is still checked by content before a comparison shows a result from the kept model.
 - The content check of the project files that runs before the kept project model is reused no longer holds up the database side of the comparison. The database side gets the routine bodies of the kept model at once, and the files are read on two threads while the database catalog is loaded. On a project of 24 thousand files the comparison after applying three functions takes 4.1 s instead of 5.4 s, and a repeated comparison 3.1-3.4 s instead of 3.4-4.6 s, at about the same CPU time. Every project file is still compared by content.
 - A repeated `Get changes` that reuses the kept project model checks the final set of project files while the difference tree is built instead of before it. On a project of 24 thousand files the pause between loading and the tree drops from about 0.23 s to none.
-- Core update: creating a project from a database and applying changes to a project now fail when a project file cannot be written, instead of leaving a truncated file and reporting success, and a failed partial update rolls back.
-- Core update: the project model and the database model take less memory. On a project of 24 thousand files that only receives changes from the database, the live heap after a repeated `Get changes` is 955 MiB instead of 1333 MiB, and the comparison time stays within the measurement noise.
+- Updated Core to `15.6.1-neo2`. Creating a project from a database and applying changes to a project now fail when a project file cannot be written, instead of leaving a truncated file and reporting success, and a failed partial update rolls back. The project model and the database model take less memory: on a project of 24 thousand files that only receives changes from the database, the live heap after a repeated `Get changes` is 955 MiB instead of 1333 MiB, and the comparison time stays within the measurement noise.
 
 ### Fixed
 

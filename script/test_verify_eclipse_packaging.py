@@ -216,7 +216,7 @@ class ExactLineTest(unittest.TestCase):
         self.assertEqual([], VERIFY.errors)
 
     def test_core_pin_has_a_single_source_of_truth(self):
-        expected_commit = "176a970ca3fb8f37241ff6e9b791082141a25a00"
+        expected_commit = "62d98ebed5986ab2308454a0071cbc6a2e014a6a"
 
         self.assertEqual(expected_commit, VERIFY.CORE_COMMIT)
         self.assertEqual(
@@ -375,11 +375,11 @@ class ExactLineTest(unittest.TestCase):
             content.find(source_gate), content.find(unit_tests))
 
     @staticmethod
-    def _core_manifest(version="15.6.1-neo1", commit=None, separator="\n"):
+    def _core_manifest(version="15.6.1-neo2", commit=None, separator="\n"):
         commit = VERIFY.CORE_COMMIT if commit is None else commit
         return separator.join((
             "Manifest-Version: 1.0",
-            "Bundle-Version: 15.6.1.neo1",
+            "Bundle-Version: 15.6.1.neo2",
             f"Implementation-Version: {version}",
             f"Implementation-Build: {commit}",
             ""))
@@ -387,7 +387,7 @@ class ExactLineTest(unittest.TestCase):
     def test_core_manifest_verification_requires_exact_versions(self):
         VERIFY.verify_core_manifest(
             "Manifest-Version: 1.0\n"
-            "Bundle-Version: 15.6.1.neo1\n",
+            "Bundle-Version: 15.6.1.neo2\n",
             "Core manifest")
 
         self.assertEqual(
@@ -415,8 +415,8 @@ class ExactLineTest(unittest.TestCase):
     def test_core_manifest_verification_rejects_a_build_without_git_metadata(self):
         VERIFY.verify_core_manifest(
             "Manifest-Version: 1.0\n"
-            "Bundle-Version: 15.6.1.neo1\n"
-            "Implementation-Version: 15.6.1-neo1\n",
+            "Bundle-Version: 15.6.1.neo2\n"
+            "Implementation-Version: 15.6.1-neo2\n",
             "Core manifest")
 
         self.assertEqual(
@@ -426,9 +426,9 @@ class ExactLineTest(unittest.TestCase):
 
     def test_core_manifest_verification_rejects_orphan_continuation(self):
         VERIFY.verify_core_manifest(
-            " Implementation-Version: 15.6.1-neo1\r\n"
+            " Implementation-Version: 15.6.1-neo2\r\n"
             "Manifest-Version: 1.0\r\n"
-            "Bundle-Version: 15.6.1.neo1\r\n"
+            "Bundle-Version: 15.6.1.neo2\r\n"
             f"Implementation-Build: {VERIFY.CORE_COMMIT}\r\n",
             "Core manifest")
 
@@ -438,21 +438,21 @@ class ExactLineTest(unittest.TestCase):
             VERIFY.errors)
 
     def test_core_manifest_verification_rejects_value_whitespace(self):
-        for value in (" 15.6.1-neo1", "15.6.1-neo1 "):
+        for value in (" 15.6.1-neo2", "15.6.1-neo2 "):
             with self.subTest(value=value):
                 VERIFY.verify_core_manifest(
                     self._core_manifest(version=value), "Core manifest")
 
                 self.assertEqual(
                     ["Core manifest 'Implementation-Version' must be exactly "
-                     f"'15.6.1-neo1', found {value!r}"],
+                     f"'15.6.1-neo2', found {value!r}"],
                     VERIFY.errors)
                 VERIFY.errors.clear()
 
     def test_core_manifest_verification_rejects_case_insensitive_duplicates(self):
         VERIFY.verify_core_manifest(
             self._core_manifest()
-            + "implementation-version: 15.6.1-neo1\n",
+            + "implementation-version: 15.6.1-neo2\n",
             "Core manifest")
 
         self.assertEqual(
@@ -463,9 +463,9 @@ class ExactLineTest(unittest.TestCase):
     def test_core_manifest_verification_accepts_crlf_and_continuations(self):
         VERIFY.verify_core_manifest(
             "Manifest-Version: 1.0\r\n"
-            "Bundle-Version: 15.6.1.neo1\r\n"
+            "Bundle-Version: 15.6.1.neo2\r\n"
             "Implementation-Version: 15.6.1-\r\n"
-            " neo1\r\n"
+            " neo2\r\n"
             f"Implementation-Build: {VERIFY.CORE_COMMIT[:20]}\r\n"
             f" {VERIFY.CORE_COMMIT[20:]}\r\n",
             "Core manifest")
@@ -475,10 +475,10 @@ class ExactLineTest(unittest.TestCase):
     def test_core_manifest_verification_ignores_per_entry_sections(self):
         VERIFY.verify_core_manifest(
             "Manifest-Version: 1.0\r\n"
-            "Bundle-Version: 15.6.1.neo1\r\n"
+            "Bundle-Version: 15.6.1.neo2\r\n"
             "\r\n"
             "Name: org/pgcodekeeper/core/utils/Utils.class\r\n"
-            "Implementation-Version: 15.6.1-neo1\r\n"
+            "Implementation-Version: 15.6.1-neo2\r\n"
             f"Implementation-Build: {VERIFY.CORE_COMMIT}\r\n",
             "Core manifest")
 

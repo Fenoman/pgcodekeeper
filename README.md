@@ -108,14 +108,14 @@ index: a partially published generation can never be opened.
 ## Build
 
 Build requires Java (JDK) 21+ and Apache Maven 3.9+. The optimized Eclipse
-bundle uses Core `15.6.1-neo1`, so install that artifact first.
+bundle uses Core `15.6.1-neo2`, so install that artifact first.
 
 ```sh
 MAVEN_REPO="$(mktemp -d)"
 
 git clone --branch neo https://github.com/Fenoman/pgcodekeeper-core.git
 cd pgcodekeeper-core
-git checkout 176a970ca3fb8f37241ff6e9b791082141a25a00
+git checkout 62d98ebed5986ab2308454a0071cbc6a2e014a6a
 mvn -B -ntp clean install -DskipTests -Dmaven.repo.local="$MAVEN_REPO"
 cd ..
 
@@ -125,7 +125,7 @@ mvn -B -ntp clean verify -DskipTests -Dmaven.repo.local="$MAVEN_REPO"
 ```
 
 CI pins Core to immutable commit
-`176a970ca3fb8f37241ff6e9b791082141a25a00`; changing the `neo` branch does
+`62d98ebed5986ab2308454a0071cbc6a2e014a6a`; changing the `neo` branch does
 not silently change a plugin build. Standalone archives for Linux, Windows,
 macOS x86_64, and macOS aarch64 are created in
 `ru.taximaxim.codekeeper.mainapp/product/rcp/target/products`.
