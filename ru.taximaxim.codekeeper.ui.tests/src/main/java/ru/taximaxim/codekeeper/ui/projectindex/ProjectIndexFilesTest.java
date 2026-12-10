@@ -20,6 +20,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -280,6 +282,57 @@ class ProjectIndexFilesTest {
             Assertions.assertArrayEquals(sha256(contents.get(i)),
                     stamps.get(i).contentSha256(), "File " + i);
         }
+    }
+
+    @Test
+    void hashAllOfManyFilesReadsOnWorkerThreads(@TempDir Path temp)
+            throws Exception {
+        var files = ManyInputFiles.write(temp, 600);
+        Set<String> threads = ConcurrentHashMap.newKeySet();
+
+        var stamps = ProjectIndexFiles.hashAll(files.current(),
+                files.rendezvousResolver(threads), () -> false);
+
+        Assertions.assertEquals(files.current().size(), stamps.size());
+        for (int i = 0; i < stamps.size(); i++) {
+            Assertions.assertEquals(files.current().get(i).path(),
+                    stamps.get(i).path(), "File " + i);
+            Assertions.assertArrayEquals(sha256(files.content(i)),
+                    stamps.get(i).contentSha256(), "File " + i);
+        }
+        Assertions.assertFalse(threads.contains(Thread.currentThread().getName()),
+                threads::toString);
+        Assertions.assertEquals(2, ManyInputFiles.digestThreadCount(threads),
+                threads::toString);
+    }
+
+    @Test
+    void hashAllFailsAtTheFirstUnreadableFileInOrder(@TempDir Path temp)
+            throws Exception {
+        var files = ManyInputFiles.write(temp, 600);
+        Files.delete(files.file(400));
+        Files.delete(files.file(100));
+
+        var failure = Assertions.assertThrows(java.io.IOException.class,
+                () -> ProjectIndexFiles.hashAll(files.current(),
+                        files.resolver(), () -> false));
+
+        Assertions.assertTrue(failure.getMessage().endsWith("100.sql"),
+                failure::getMessage);
+        Assertions.assertEquals(List.of(), ManyInputFiles.liveDigestThreads());
+    }
+
+    @Test
+    void hashAllLeavesNoDigestThreadsAfterCancellation(@TempDir Path temp)
+            throws Exception {
+        var files = ManyInputFiles.write(temp, 600);
+        var checks = new AtomicInteger();
+
+        Assertions.assertThrows(InterruptedException.class,
+                () -> ProjectIndexFiles.hashAll(files.current(),
+                        files.resolver(), () -> checks.incrementAndGet() > 50));
+
+        Assertions.assertEquals(List.of(), ManyInputFiles.liveDigestThreads());
     }
 
     @Test

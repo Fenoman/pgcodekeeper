@@ -80,12 +80,13 @@ public final class ProjectIndexFiles {
         Objects.requireNonNull(resolver, "resolver");
         Objects.requireNonNull(cancelled, "cancelled");
         List<ProjectFileStamp> result = new ArrayList<>(files.size());
-        DigestReader reader = digestReader(resolver, cancelled);
-        for (CurrentFile file : files) {
-            checkCancelled(cancelled);
-            result.add(new ProjectFileStamp(file.path(),
-                    file.eclipseModificationStamp(), file.size(),
-                    file.lastModifiedMillis(), reader.sha256(file)));
+        try (var reader = new ParallelDigestReader(files, resolver, cancelled)) {
+            for (CurrentFile file : files) {
+                checkCancelled(cancelled);
+                result.add(new ProjectFileStamp(file.path(),
+                        file.eclipseModificationStamp(), file.size(),
+                        file.lastModifiedMillis(), reader.sha256(file)));
+            }
         }
         return List.copyOf(result);
     }

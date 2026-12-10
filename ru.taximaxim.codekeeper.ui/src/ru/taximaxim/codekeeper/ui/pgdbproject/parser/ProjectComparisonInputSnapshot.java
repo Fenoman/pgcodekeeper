@@ -16,13 +16,18 @@
 package ru.taximaxim.codekeeper.ui.pgdbproject.parser;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 
 import org.pgcodekeeper.core.database.api.loader.ProjectInputFingerprint;
 
+import ru.taximaxim.codekeeper.ui.projectindex.IndexPathRef;
+import ru.taximaxim.codekeeper.ui.projectindex.ParallelDigestReader;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectFileStamp;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexFiles;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexPathResolver;
@@ -98,11 +103,31 @@ final class ProjectComparisonInputSnapshot {
                 files, current, digestReader, cancelled);
     }
 
+    /**
+     * Validates every file by content. The files the validator will hash, the
+     * ones whose path and size match a stamp, are read ahead in stamp order by
+     * a {@link ParallelDigestReader}, while the validator stays the only
+     * consumer and keeps its order and divergence budget.
+     */
     Result validateContent(List<CurrentFile> current,
             ProjectIndexPathResolver resolver, BooleanSupplier cancelled)
             throws IOException, InterruptedException {
-        return ProjectIndexWarmValidator.validateContent(files, current,
-                ProjectIndexFiles.digestReader(resolver, cancelled), cancelled);
+        Objects.requireNonNull(current, "current"); //$NON-NLS-1$
+        Map<IndexPathRef, CurrentFile> byPath = HashMap.newHashMap(current.size());
+        for (CurrentFile file : current) {
+            byPath.putIfAbsent(file.path(), file);
+        }
+        List<CurrentFile> planned = new ArrayList<>(files.size());
+        for (ProjectFileStamp stamp : files) {
+            CurrentFile file = byPath.get(stamp.path());
+            if (file != null && file.size() == stamp.size()) {
+                planned.add(file);
+            }
+        }
+        try (var reader = new ParallelDigestReader(planned, resolver, cancelled)) {
+            return ProjectIndexWarmValidator.validateContent(files, current,
+                    reader, cancelled);
+        }
     }
 
     int fileCount() {

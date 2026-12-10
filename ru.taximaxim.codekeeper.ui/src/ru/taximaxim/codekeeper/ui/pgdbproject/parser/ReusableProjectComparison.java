@@ -41,6 +41,7 @@ import org.pgcodekeeper.core.analysis.AnalysisReplayPayload;
 import org.pgcodekeeper.core.api.ComparisonDepth;
 import org.pgcodekeeper.core.database.api.IDatabaseProvider;
 import org.pgcodekeeper.core.database.api.loader.ComparisonLoaderFactories;
+import org.pgcodekeeper.core.database.api.loader.IComparisonAnalysisLifecycle;
 import org.pgcodekeeper.core.database.api.loader.ILoaderFactory;
 import org.pgcodekeeper.core.database.api.loader.IProjectLoader;
 import org.pgcodekeeper.core.database.api.loader.ProjectInputFingerprint;
@@ -489,19 +490,12 @@ public final class ReusableProjectComparison implements AutoCloseable {
                                     model.database(),
                                     model.routineSnapshot(),
                                     sideSettings, oldName)
-                            : new PreloadedStructuralProjectLoader(
+                            : new ValidatingStructuralLoader(
                                     model.database(), model.routineSnapshot(),
-                                    sideSettings, oldName) {
-                                @Override
-                                public PgDatabase load() throws IOException, InterruptedException {
-                                    PgDatabase database = super.load();
-                                    // Reuse the coordinator's OLD task so file validation
-                                    // overlaps NEW without an additional executor.
-                                    inputValidation.set(validateWarmInputs(model, project,
-                                            projectRoot, provider, settings, monitor, depth));
-                                    return database;
-                                }
-                            });
+                                    sideSettings, oldName,
+                                    () -> inputValidation.set(validateWarmInputs(
+                                            model, project, projectRoot, provider,
+                                            settings, monitor, depth))));
             progress.enterPhase(Phase.CORE_LOAD);
             UIComparisonLoader.LoadedModels loaded =
                     UIComparisonLoader.loadModels(
@@ -767,6 +761,55 @@ public final class ReusableProjectComparison implements AutoCloseable {
                 ? model.inputs().validateContent(current.files(), current.resolver(), cancelled)
                 : model.inputs().validate(current.files(), current.resolver(), cancelled);
         return new WarmInputValidation(current, validation);
+    }
+
+    /**
+     * OLD side of a warm structural comparison.
+     *
+     * <p>Why. The coordinator shares the project routine bodies with NEW only
+     * after {@code load()} returns, and NEW waits for them. Returning the
+     * stored model at once lets NEW go on while the project files are read.</p>
+     *
+     * <p>What it does. {@code load()} serves the stored model.
+     * {@link #comparisonStructureLoaded()} runs the file validation on the
+     * same OLD task, after the bodies are shared and while NEW may still be
+     * loading. A run in which that hook never fires leaves no validation
+     * result, and the caller rejects the warm model.</p>
+     */
+    private static final class ValidatingStructuralLoader
+            extends PreloadedStructuralProjectLoader
+            implements IComparisonAnalysisLifecycle {
+
+        @FunctionalInterface
+        interface ValidationStep {
+            void run() throws IOException, InterruptedException;
+        }
+
+        private final ValidationStep validation;
+
+        ValidatingStructuralLoader(PgDatabase database,
+                ReusableProjectRoutineBodySnapshot routineSnapshot,
+                ISettings settings, String databaseName,
+                ValidationStep validation) {
+            super(database, routineSnapshot, settings, databaseName);
+            this.validation = Objects.requireNonNull(validation, "validation"); //$NON-NLS-1$
+        }
+
+        @Override
+        public void comparisonStructureLoaded()
+                throws IOException, InterruptedException {
+            validation.run();
+        }
+
+        @Override
+        public void comparisonAnalysisSucceeded() {
+            // A structural comparison runs no analysis.
+        }
+
+        @Override
+        public void comparisonFailed() {
+            // Holds nothing to release, the stored model belongs to the cache.
+        }
     }
 
     /**

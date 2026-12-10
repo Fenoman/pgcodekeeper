@@ -56,6 +56,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IProjectDescription;
@@ -1357,6 +1358,7 @@ class ReusableProjectComparisonTest {
             var inspected = new AtomicInteger();
             var loaderCreations = new AtomicInteger();
             var remoteFinished = new AtomicBoolean();
+            var firstInspectionAfterStructure = new AtomicReference<Boolean>();
             IDatabaseProvider provider = mock(IDatabaseProvider.class);
             when(provider.getProjectLoader(any(Path.class), any(ISettings.class),
                     anyCollection(), anyCollection(), anyCollection(), any(Path.class)))
@@ -1370,6 +1372,10 @@ class ReusableProjectComparisonTest {
                         }
                         IProjectLoader loader = mock(IProjectLoader.class, delegatesTo(real));
                         doAnswer(ignored -> {
+                            firstInspectionAfterStructure.compareAndSet(null,
+                                    StackWalker.getInstance().walk(frames -> frames.anyMatch(
+                                            frame -> "comparisonStructureLoaded".equals(
+                                                    frame.getMethodName()))));
                             assertTrue(remoteStarted.await(3, TimeUnit.SECONDS),
                                     "NEW must start before project file validation finishes");
                             inspectionStarted.countDown();
@@ -1399,6 +1405,8 @@ class ReusableProjectComparisonTest {
             var prepared = fixture.tryLoad(provider, observedRemote, settings(fixture.monitor)).orElseThrow();
             assertEquals(warmRun, prepared.reused());
             assertEquals(2, inspected.get());
+            assertEquals(Boolean.TRUE, firstInspectionAfterStructure.get(),
+                    "project files are validated after the project structure is shared with NEW");
             prepared.close();
         }
     }

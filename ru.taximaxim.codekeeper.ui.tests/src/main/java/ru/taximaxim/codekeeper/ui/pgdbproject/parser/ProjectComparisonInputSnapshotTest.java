@@ -24,6 +24,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -33,6 +35,8 @@ import org.pgcodekeeper.core.database.api.loader.ProjectInputFingerprint;
 
 import ru.taximaxim.codekeeper.ui.projectindex.IndexPathOrigin;
 import ru.taximaxim.codekeeper.ui.projectindex.IndexPathRef;
+import ru.taximaxim.codekeeper.ui.projectindex.ManyInputFiles;
+import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexFiles;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexPathResolver;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexWarmValidator;
 import ru.taximaxim.codekeeper.ui.projectindex.ProjectIndexWarmValidator.CurrentFile;
@@ -174,6 +178,69 @@ class ProjectComparisonInputSnapshotTest {
         assertThrows(InterruptedException.class,
                 () -> snapshot.validate(List.of(current),
                         resolver(root), cancelled::get));
+    }
+
+    @Test
+    void contentValidationOfManyFilesReadsOnWorkerThreads(@TempDir Path temp)
+            throws Exception {
+        var files = ManyInputFiles.write(temp, 600);
+        var snapshot = ProjectComparisonInputSnapshot.of(ProjectIndexFiles
+                .hashAll(files.current(), files.resolver(), () -> false));
+        Set<String> threads = ConcurrentHashMap.newKeySet();
+
+        var result = snapshot.validateContent(files.current(),
+                files.rendezvousResolver(threads), () -> false);
+
+        assertTrue(result.hit(), result::toString);
+        assertEquals(600, result.hashedFiles());
+        assertFalse(threads.contains(Thread.currentThread().getName()),
+                threads::toString);
+        assertEquals(2, ManyInputFiles.digestThreadCount(threads),
+                threads::toString);
+    }
+
+    @Test
+    void contentValidationFindsASameSizeEditBehindTheWorkers(
+            @TempDir Path temp) throws Exception {
+        var files = ManyInputFiles.write(temp, 600);
+        var snapshot = ProjectComparisonInputSnapshot.of(ProjectIndexFiles
+                .hashAll(files.current(), files.resolver(), () -> false));
+        editKeepingSize(files, 300);
+
+        var result = snapshot.validateContent(files.current(),
+                files.resolver(), () -> false);
+
+        assertFalse(result.hit());
+        assertEquals(List.of(files.current().get(300).path()), result.changed());
+        assertEquals(600, result.hashedFiles());
+        assertTrue(result.complete());
+    }
+
+    @Test
+    void contentValidationStopsAtTheBudgetLikeTheSequentialOne(
+            @TempDir Path temp) throws Exception {
+        var files = ManyInputFiles.write(temp, 600);
+        var stamps = ProjectIndexFiles.hashAll(files.current(),
+                files.resolver(), () -> false);
+        for (int i = 100; i < 170; i++) {
+            editKeepingSize(files, i);
+        }
+
+        var result = ProjectComparisonInputSnapshot.of(stamps)
+                .validateContent(files.current(), files.resolver(),
+                        () -> false);
+
+        assertFalse(result.complete(), result::toString);
+        assertEquals(ProjectIndexWarmValidator.validateContent(stamps,
+                files.current(),
+                ProjectIndexFiles.digestReader(files.resolver(), () -> false),
+                () -> false), result);
+    }
+
+    private static void editKeepingSize(ManyInputFiles files, int index)
+            throws Exception {
+        Files.writeString(files.file(index),
+                files.content(index).replace("SELECT", "select"));
     }
 
     private static Path write(Path file, String content) throws Exception {
