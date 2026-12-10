@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ### Fixed
 
 - A `Get changes` run that failed no longer keeps the analyzed project in memory. A failed run stays in the Progress view until it is removed there, and it held the whole project model with its parse trees: on a large project about 1.6 GB per entry, so two failures in a row ended in an out-of-memory error with a 4 GB heap.
+- A migration run by an external command (`Migration using command (replaces JDBC)`) no longer starts when its script could not be written to the temporary file. A full disk left the file empty or cut short and the command ran on what was left: an empty file looked like a successful migration, and a command outside a single transaction applied part of the script. The run now stops with the write error.
+- Cancelling a migration run by an external command now stops the command, and a cancellation that arrives before the command starts keeps it from starting. The command used to run to its end, so a cancelled migration was applied anyway. The default command (`psql -1`) runs the script in one transaction, so a command stopped before the commit changes nothing.
+- A migration run by an external command no longer keeps what the command prints in memory. The default command echoes every statement it runs (`psql -e`), and that output, as large as the script and never shown, was held twice until the command finished. The error output of the command still goes to the console.
+- A migration run by an external command now works when the path of the temporary directory has a space in it, as under a Windows profile of a user named with two words. The path of the script was split into two arguments, and the command could not find the file.
 
 ## [15.6.1-neo1] - 2026-12-08
 

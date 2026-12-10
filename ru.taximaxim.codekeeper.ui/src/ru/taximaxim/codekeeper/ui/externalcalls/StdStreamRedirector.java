@@ -17,7 +17,6 @@
 package ru.taximaxim.codekeeper.ui.externalcalls;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -64,21 +63,34 @@ final class StdStreamRedirector {
     }
 
     /**
-     * Launches a process redirecting stderr messages into {@link UiProgressReporter}.
-     * Stdout is read and returned after the process finishes.<br>
-     * Blocks until process finishes and all output is consumed.
+     * Launches a process, redirects its stderr into {@link UiProgressReporter}
+     * and blocks until the process finishes and its stderr is consumed.
+     *
+     * <p>Output. Stdout goes nowhere. Nothing reads it, and a client that
+     * echoes what it runs, as {@code psql -e} does, prints as much as the
+     * script it was given.</p>
+     *
+     * <p>Cancellation. A thread interrupted before the start does not start
+     * the process. An interrupt during the wait destroys the process, so a
+     * cancelled run does not go on to finish the migration. The interrupt
+     * stays set on return.</p>
      *
      * @param pb process to start
-     * @return captured stdout output
-     * @throws IOException
+     * @throws IOException if the process cannot start, exits with an error
+     *         or its stderr cannot be read
      */
-    public byte[] launchAndRedirect(ProcessBuilder pb) throws IOException {
+    public void launchAndRedirect(ProcessBuilder pb) throws IOException {
+        if (Thread.currentThread().isInterrupted()) {
+            return;
+        }
         String cmd = String.join(" ", pb.command()); //$NON-NLS-1$
         Log.log(Log.LOG_INFO, cmd);
         reporter.writeMessage(cmd);
 
+        pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
         Process p = pb.start();
-        try (InputStream in = p.getInputStream(); InputStream err = p.getErrorStream()) {
+        boolean interrupted = false;
+        try (InputStream err = p.getErrorStream()) {
             Thread redirectorThread = new Thread(new StdStreamRedirectorWorker(err));
             AtomicReference<Throwable> lastException = new AtomicReference<>();
             redirectorThread.setUncaughtExceptionHandler((t1, e) -> {
@@ -88,16 +100,10 @@ final class StdStreamRedirector {
             });
             redirectorThread.start();
 
-            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-            int nRead;
-            byte[] data = new byte[1024];
-            while ((nRead = in.read(data, 0, data.length)) != -1) {
-                buffer.write(data, 0, nRead);
-            }
-
             try {
                 p.waitFor();
             } catch (InterruptedException ex) {
+                interrupted = true;
                 isDestroyed = true;
                 p.destroy();
                 try {
@@ -129,8 +135,10 @@ final class StdStreamRedirector {
                 throw new IOException(Messages.StdStreamRedirector_error_reading_std_external.formatted(
                         lastException.get().getLocalizedMessage()), lastException.get());
             }
-
-            return buffer.toByteArray();
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }
