@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - The content check of the project files that runs before the kept project model is reused no longer holds up the database side of the comparison. The database side gets the routine bodies of the kept model at once, and the files are read on two threads while the database catalog is loaded. On a project of 24 thousand files the comparison after applying three functions takes 4.1 s instead of 5.4 s, and a repeated comparison 3.1-3.4 s instead of 3.4-4.6 s, at about the same CPU time. Every project file is still compared by content.
 - A repeated `Get changes` that reuses the kept project model checks the final set of project files while the difference tree is built instead of before it. On a project of 24 thousand files the pause between loading and the tree drops from about 0.23 s to none.
 - Core update: creating a project from a database and applying changes to a project now fail when a project file cannot be written, instead of leaving a truncated file and reporting success, and a failed partial update rolls back.
+- Core update: the project model and the database model take less memory. On a project of 24 thousand files that only receives changes from the database, the live heap after a repeated `Get changes` is 955 MiB instead of 1333 MiB, and the comparison time stays within the measurement noise.
 
 ### Fixed
 
