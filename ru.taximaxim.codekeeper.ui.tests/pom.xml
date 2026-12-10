@@ -52,5 +52,39 @@
                 </plugins>
             </build>
         </profile>
+        <!--
+            Leaves the SWTBot tests out of runs on macOS.
+
+            Why. On macOS the test workbench opens native dialogs over the
+            developer's desktop, SWTBot cannot reach them and each such test
+            waits for its timeout, so the suite takes minutes longer and the
+            result depends on where the focus is. The UI tests run on Linux.
+
+            How to run them on macOS anyway: mvn verify -P '!macos-skip-swtbot'
+        -->
+        <profile>
+            <id>macos-skip-swtbot</id>
+            <activation>
+                <os>
+                    <family>mac</family>
+                </os>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.eclipse.tycho</groupId>
+                        <artifactId>tycho-surefire-plugin</artifactId>
+                        <version>${tycho.version}</version>
+                        <configuration>
+                            <excludes>
+                                <!-- The default exclude, replaced once excludes are set. -->
+                                <exclude>**/*$*</exclude>
+                                <exclude>**/swtbot/**</exclude>
+                            </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
     </profiles>
 </project>
